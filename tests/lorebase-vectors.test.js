@@ -5,7 +5,8 @@
  * current by what is written and deleted; writes in batches of whole entries, stored before the stale points are
  * deleted; a wrong embedding setup fails the rest of a run at once; a stop leaves the batches not yet sent; the points
  * of entries no longer selected deleted; Delete all; what the session knew of one book's vectors and failures
- * forgotten once Remove from LoreBase deletes them; an edit SillyTavern saves written again in the background; and,
+ * forgotten once Remove from LoreBase deletes them; an edit SillyTavern saves written again in the background, after the
+ * keys of the entries the book no longer holds are deleted (pruneBookKeys, tests/lorebase-keys.test.js); and,
  * for the Database Browser's rows, a book tenant read whole with its dense vectors in the collection named, a vectors
  * file's points stored with their vectors, and a tenant deleted; a reply's search, both texts over every book taking
  * part in the collection LoreBase reads now. The vector API is a stand-in holding points in memory, routed by the real
@@ -15,7 +16,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { oneSelectionRecord } from './lorebase-book-record.js';
 
 const host = vi.hoisted(() => ({
-    handle: 'rabbit',
+    handle: 'heron',
     settings: { vectfox: {} },
     books: {},
     handlers: {},
@@ -37,6 +38,9 @@ vi.mock('../src/sillytavern/events.js', () => ({
 }));
 vi.mock('../src/sillytavern/world-info.js', () => ({ loadWorldInfo: async bookName => host.books[bookName] }));
 vi.mock('../src/shared/model-config-notifier.js', () => ({ notifyInvalidModel: vi.fn() }));
+vi.mock('../src/features/lorebase/lorebase-keys.js', () => ({
+    pruneBookKeys: vi.fn(async (bookName) => { host.calls.push({ action: 'prune keys', bookName }); }),
+}));
 vi.mock('../src/features/embedding/index.js', () => ({
     getModelFromSettings: settings => settings.embedding_model ?? 'baai/bge-m3',
     // A piece size of 8 words, so a long message is cut to its newest words.
@@ -104,12 +108,12 @@ const deleted = () => host.calls.filter(call => call.action === 'delete');
 
 function selectEntries(entries, uids = entries.map(entry => String(entry.uid))) {
     host.books[BOOK] = { entries: Object.fromEntries(entries.map(entry => [entry.uid, entry])) };
-    host.settings.vectfox.lorebase_books = { [BOOK]: oneSelectionRecord({ selectedUids: uids, pinnedSections: [], lockedToChatIds: [], lockedToCharacterAvatars: [] }) };
+    host.settings.vectfox.lorebase_books = { [BOOK]: oneSelectionRecord({ selectedUids: uids, lockedToChatIds: [], lockedToCharacterAvatars: [] }) };
 }
 
 beforeEach(async () => {
     vi.resetModules();
-    host.handle = 'rabbit';
+    host.handle = 'heron';
     host.settings.vectfox = { enabled: true, lorebase_enabled: true, vector_backend: 'qdrant' };
     host.books = {};
     host.handlers = {};
@@ -133,12 +137,12 @@ describe('a book tenant, for the Database Browser', () => {
     const listed = () => host.calls.filter(call => call.action === 'list');
 
     it('names the collection LoreBase reads now: the account\'s own, or vectfox_main while One shared collection is on', () => {
-        expect(vectors.loreBaseVectorsCollection(SETTINGS)).toBe('vf_lorebase_rabbit');
+        expect(vectors.loreBaseVectorsCollection(SETTINGS)).toBe('vf_lorebase_heron');
         expect(vectors.loreBaseVectorsCollection({ ...SETTINGS, qdrant_multitenancy: true })).toBe('vectfox_main');
     });
 
     it('reads every point of a tenant in the collection named, its dense vector taken from beside the sparse one', async () => {
-        const tenant = core.loreBaseBookCollectionId(BOOK, 'rabbit');
+        const tenant = core.loreBaseBookCollectionId(BOOK, 'heron');
         host.qdrant.set(`vectfox_main|${tenant}`, new Map([
             [11, { text: 'Lighthouse', entryUid: '3', vector: { '': [0.1, 0.2], text_sparse: { indices: [1], values: [1] } } }],
             [12, { text: 'Buoy', entryUid: '4', vector: [0.3, 0.4] }],
@@ -152,12 +156,12 @@ describe('a book tenant, for the Database Browser', () => {
 
     it("gives View chunks the tenant as a lorebook's collection, read in whichever collection holds it", async () => {
         const { qdrantTarget } = await import('../src/features/vector-backend/qdrant-target.js');
-        const tenant = core.loreBaseBookCollectionId(BOOK, 'rabbit');
-        const row = { tenant, collection: 'vf_lorebase_rabbit', book: BOOK, pointCount: 504, embeddingSource: 'openrouter', embeddingModel: 'baai/bge-m3' };
+        const tenant = core.loreBaseBookCollectionId(BOOK, 'heron');
+        const row = { tenant, collection: 'vf_lorebase_heron', book: BOOK, pointCount: 504, embeddingSource: 'openrouter', embeddingModel: 'baai/bge-m3' };
         const here = vectors.tenantChunkSource(row, SETTINGS);
         expect(here.collection).toEqual({ id: tenant, name: BOOK, type: 'lorebook', backend: 'qdrant', source: 'openrouter', model: 'baai/bge-m3', chunkCount: 504 });
         expect(here.settings.vector_backend).toBe('qdrant');
-        expect(qdrantTarget(tenant, here.settings)).toEqual({ collectionId: 'vf_lorebase_rabbit', filters: { content_type: tenant } });
+        expect(qdrantTarget(tenant, here.settings)).toEqual({ collectionId: 'vf_lorebase_heron', filters: { content_type: tenant } });
         // A leftover in vectfox_main, whose points name no book.
         const leftover = vectors.tenantChunkSource({ ...row, collection: 'vectfox_main', book: null }, SETTINGS);
         expect(leftover.collection.name).toBe(tenant);
@@ -169,9 +173,9 @@ describe('a book tenant, for the Database Browser', () => {
         selectEntries([lighthouse]);
         const [{ points }] = vectors.entriesWithPoints(BOOK, [lighthouse]);
         await vectors.importBookPoints(BOOK, points.map(point => ({ point, vector: [0.5, 0.5] })), SETTINGS);
-        const bookId = core.loreBaseBookCollectionId(BOOK, 'rabbit');
-        expect(inserted()).toEqual([{ action: 'insert', target: { collectionId: 'vf_lorebase_rabbit', filters: { content_type: bookId } }, hashes: points.map(point => point.hash) }]);
-        const stored = host.qdrant.get(`vf_lorebase_rabbit|${bookId}`);
+        const bookId = core.loreBaseBookCollectionId(BOOK, 'heron');
+        expect(inserted()).toEqual([{ action: 'insert', target: { collectionId: 'vf_lorebase_heron', filters: { content_type: bookId } }, hashes: points.map(point => point.hash) }]);
+        const stored = host.qdrant.get(`vf_lorebase_heron|${bookId}`);
         expect([...stored.values()].map(point => [point.id, point.entryUid, point.partNumber, point.vector])).toEqual(
             points.map(point => [point.id, '3', point.partNumber, [0.5, 0.5]]));
         await vectors.bookVectors([BOOK], SETTINGS);
@@ -192,13 +196,13 @@ describe('a book tenant, for the Database Browser', () => {
     it('deletes one tenant in the collection named, and reads the books again next time; a refused delete throws', async () => {
         selectEntries([lighthouse]);
         await vectors.bookVectors([BOOK], SETTINGS);
-        const tenant = core.loreBaseBookCollectionId('Old Harbor', 'rabbit');
+        const tenant = core.loreBaseBookCollectionId('Old Harbor', 'heron');
         await vectors.deleteTenantPoints(tenant, 'vectfox_main', SETTINGS);
         expect(host.calls.find(call => call.action === 'purge')).toEqual({ action: 'purge', target: { collectionId: 'vectfox_main', filters: { content_type: tenant } }, isShared: true });
         await vectors.bookVectors([BOOK], SETTINGS);
         expect(listed()).toHaveLength(2);
         host.isPurgeRefused = true;
-        await expect(vectors.deleteTenantPoints(tenant, 'vf_lorebase_rabbit', SETTINGS)).rejects.toThrow(`Similharity could not delete the vectors of ${tenant} in vf_lorebase_rabbit`);
+        await expect(vectors.deleteTenantPoints(tenant, 'vf_lorebase_heron', SETTINGS)).rejects.toThrow(`Similharity could not delete the vectors of ${tenant} in vf_lorebase_heron`);
     });
 });
 
@@ -219,10 +223,10 @@ describe("a reply's search", () => {
         const searches = host.calls.filter(call => call.action === 'search');
         expect(searches).toEqual([{
             action: 'search',
-            collectionIds: [core.loreBaseBookCollectionId(BOOK, 'rabbit'), core.loreBaseBookCollectionId('Wren Journal', 'rabbit')],
+            collectionIds: [core.loreBaseBookCollectionId(BOOK, 'heron'), core.loreBaseBookCollectionId('Wren Journal', 'heron')],
             texts: ['Who keeps it tonight?', expect.stringMatching(/the long storm took the old keeper\.$/u)],
             topK: 400,
-            collection: 'vf_lorebase_rabbit',
+            collection: 'vf_lorebase_heron',
         }]);
         // Cut by characters, as the trials cut it, so it may start inside a word.
         expect(searches[0].texts[1].split(/\s+/).length).toBeLessThanOrEqual(8);
@@ -237,14 +241,14 @@ describe('where the vectors live (Q6)', () => {
     it("keeps every book in the account's own collection while One shared collection is off, each a tenant by its ID", async () => {
         await vectors.writeBookVectors(BOOK, [buoy], [buoy], SETTINGS);
         expect(inserted()[0].target).toEqual({
-            collectionId: 'vf_lorebase_rabbit',
-            filters: { content_type: core.loreBaseBookCollectionId(BOOK, 'rabbit') },
+            collectionId: 'vf_lorebase_heron',
+            filters: { content_type: core.loreBaseBookCollectionId(BOOK, 'heron') },
         });
     });
 
     it('keeps them in vectfox_main while it is on, as every collection is', async () => {
         await vectors.writeBookVectors(BOOK, [buoy], [buoy], { ...SETTINGS, qdrant_multitenancy: true });
-        expect(inserted()[0].target).toEqual({ collectionId: 'vectfox_main', filters: { content_type: core.loreBaseBookCollectionId(BOOK, 'rabbit') } });
+        expect(inserted()[0].target).toEqual({ collectionId: 'vectfox_main', filters: { content_type: core.loreBaseBookCollectionId(BOOK, 'heron') } });
     });
 
     it('reads every point of a book once a session, and again when asked to', async () => {
@@ -267,7 +271,7 @@ describe('writing vectors', () => {
         expect(inserted().map(call => call.hashes.length)).toEqual([3, 1]);
         expect(done).toEqual([[3, null], [4, null], [5, null]]);
         const [stored] = [...host.qdrant.values()];
-        const firstPart = core.entryPoints(lighthouse, core.loreBaseBookCollectionId(BOOK, 'rabbit'))[0];
+        const firstPart = core.entryPoints(lighthouse, core.loreBaseBookCollectionId(BOOK, 'heron'))[0];
         expect(stored.get(firstPart.hash)).toMatchObject({ id: firstPart.id, text: firstPart.text, entryUid: '3' });
         await vectors.bookVectors([BOOK], SETTINGS);
         expect([lighthouse, buoy, pier].map(entry => vectors.hasStoredCurrentVectors(BOOK, entry, SETTINGS))).toEqual([true, true, true]);
@@ -285,7 +289,7 @@ describe('writing vectors', () => {
         host.calls = [];
         const edited = { ...lighthouse, content: '[History]\nThe lighthouse was raised in the year of the long storm.\n[Keeper]\nKeeper Wren trims the wick.' };
         await vectors.writeBookVectors(BOOK, [edited], [edited], SETTINGS);
-        const bookId = core.loreBaseBookCollectionId(BOOK, 'rabbit');
+        const bookId = core.loreBaseBookCollectionId(BOOK, 'heron');
         expect(host.calls.map(call => call.action)).toEqual(['insert', 'delete']);
         expect(inserted()[0].hashes).toEqual([core.entryPoints(edited, bookId)[1].hash]);
         expect(deleted()[0].hashes).toEqual([core.entryPoints(lighthouse, bookId)[1].hash]);
@@ -356,7 +360,7 @@ describe('deleting vectors', () => {
         host.calls = [];
         await vectors.pruneBookVectors(BOOK, SETTINGS);
         expect(inserted()).toEqual([]);
-        expect(deleted()[0].hashes).toEqual([core.entryPoints(buoy, core.loreBaseBookCollectionId(BOOK, 'rabbit'))[0].hash]);
+        expect(deleted()[0].hashes).toEqual([core.entryPoints(buoy, core.loreBaseBookCollectionId(BOOK, 'heron'))[0].hash]);
     });
 
     it('keeps the points of an entry another selection of the book still holds', async () => {
@@ -364,7 +368,7 @@ describe('deleting vectors', () => {
         await vectors.writeBookVectors(BOOK, [lighthouse, buoy], [lighthouse, buoy], SETTINGS);
         selectEntries([lighthouse, buoy], ['3']);
         host.settings.vectfox.lorebase_books[BOOK].selections.push({
-            id: 'night', name: 'Night watch', selectedUids: ['4'], pinnedSections: [], lockedToChatIds: [], lockedToCharacterAvatars: [],
+            id: 'night', name: 'Night watch', selectedEntries: ['4'], lockedToChatIds: [], lockedToCharacterAvatars: [],
         });
         host.calls = [];
         await vectors.pruneBookVectors(BOOK, SETTINGS);
@@ -388,9 +392,9 @@ describe('deleting vectors', () => {
     it('deletes one tenant whole, and forgets what it held so the next read finds what is left', async () => {
         await vectors.writeBookVectors(BOOK, [buoy], [buoy], SETTINGS);
         host.calls = [];
-        await vectors.deleteTenantPoints(core.loreBaseBookCollectionId(BOOK, 'rabbit'), 'vectfox_main', SETTINGS);
+        await vectors.deleteTenantPoints(core.loreBaseBookCollectionId(BOOK, 'heron'), 'vectfox_main', SETTINGS);
         expect(host.calls.map(call => call.target)).toEqual([
-            { collectionId: 'vectfox_main', filters: { content_type: core.loreBaseBookCollectionId(BOOK, 'rabbit') } },
+            { collectionId: 'vectfox_main', filters: { content_type: core.loreBaseBookCollectionId(BOOK, 'heron') } },
         ]);
         await vectors.bookVectors([BOOK], SETTINGS);
         expect(host.calls.at(-1).action).toBe('list');
@@ -408,22 +412,34 @@ describe('an edit SillyTavern saves', () => {
         vi.useFakeTimers();
         Object.assign(host.settings.vectfox, SETTINGS);
         selectEntries([lighthouse, buoy]);
-        vectors.initializeLoreBaseVectors();
+        vectors.followEditedBooks();
         await vectors.writeBookVectors(BOOK, [lighthouse, buoy], [lighthouse], host.settings.vectfox);
         host.calls = [];
         const edited = { ...lighthouse, content: '[History]\nThe lighthouse was raised in the year of the long storm.\n[Keeper]\nKeeper Wren trims the wick.' };
         const editedBuoy = { ...buoy, content: 'Two red buoys mark the reef.' };
         await saveEdit([edited, editedBuoy]);
-        const bookId = core.loreBaseBookCollectionId(BOOK, 'rabbit');
+        const bookId = core.loreBaseBookCollectionId(BOOK, 'heron');
         expect(inserted().map(call => call.hashes)).toEqual([[core.entryPoints(edited, bookId)[1].hash]]);
         expect(deleted()[0].hashes).toEqual([core.entryPoints(lighthouse, bookId)[1].hash]);
+    });
+
+    it('deletes the keys of the entries the book no longer holds first, once the saves settle', async () => {
+        vi.useFakeTimers();
+        Object.assign(host.settings.vectfox, SETTINGS);
+        selectEntries([lighthouse, buoy]);
+        vectors.followEditedBooks();
+        await vectors.writeBookVectors(BOOK, [lighthouse, buoy], [lighthouse, buoy], host.settings.vectfox);
+        host.calls = [];
+        await saveEdit([lighthouse]);
+        expect(host.calls[0]).toEqual({ action: 'prune keys', bookName: BOOK });
+        expect(host.calls.filter(call => call.action === 'prune keys')).toHaveLength(1);
     });
 
     it('writes once for a burst of saves', async () => {
         vi.useFakeTimers();
         Object.assign(host.settings.vectfox, SETTINGS);
         selectEntries([buoy]);
-        vectors.initializeLoreBaseVectors();
+        vectors.followEditedBooks();
         await vectors.writeBookVectors(BOOK, [buoy], [buoy], host.settings.vectfox);
         host.calls = [];
         host.handlers.worldinfo_updated(BOOK);
@@ -436,7 +452,7 @@ describe('an edit SillyTavern saves', () => {
         vi.useFakeTimers();
         Object.assign(host.settings.vectfox, SETTINGS, { lorebase_enabled: false });
         selectEntries([buoy]);
-        vectors.initializeLoreBaseVectors();
+        vectors.followEditedBooks();
         await vectors.writeBookVectors(BOOK, [buoy], [buoy], host.settings.vectfox);
         host.calls = [];
         await saveEdit([{ ...buoy, content: 'Two red buoys mark the reef.' }]);
@@ -486,7 +502,7 @@ describe("each entry's vectors, as this session knows them (§7.1, §7.3 of lore
         host.insertFailure = () => new Error('the embedding server refused');
         await vectors.writeBookVectors(BOOK, [lighthouse, buoy], [buoy], SETTINGS);
         expect(vectors.vectorStateOf(BOOK, buoy, SETTINGS).status).toBe('failed');
-        await vectors.deleteTenantPoints(core.loreBaseBookCollectionId(BOOK, 'rabbit'), 'vf_lorebase_rabbit', SETTINGS);
+        await vectors.deleteTenantPoints(core.loreBaseBookCollectionId(BOOK, 'heron'), 'vf_lorebase_heron', SETTINGS);
         vectors.forgetVectorWriteFailures();
         await vectors.bookVectors([BOOK], SETTINGS);
         expect(vectors.vectorStateOf(BOOK, buoy, SETTINGS)).toEqual({ status: 'missing' });

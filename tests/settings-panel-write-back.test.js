@@ -10,7 +10,12 @@
  * (connection plan §1, §3); that start-up schedules the one-time notice on manual
  * OpenRouter and vLLM with the store itself, unshown on an install that never saw it (row N1);
  * that it hands the LLM calls the public API's marker for VectFox's own requests, its switch off on a new install
- * (U1); and that it hands story order the public API's message sources (H4).
+ * (U1); that Search memory on each reply starts on, for a new install and one that saved none (§3.6 of
+ * InternalProject/Vectfox/plans/slash-commands.md); that it hands LoreBase's notification of a changed book the public API's announcement (W4 of
+ * InternalProject/Vectfox/plans/executed/public-api-writes.md); that it hands the panel's PublicAPI page the public API's
+ * answers to other extensions' writes, with Suppress all warnings off on a new install (W7); that it hands story
+ * order the public API's message sources (H4); and that it registers VectFox's slash commands once (C1 of
+ * InternalProject/Vectfox/plans/slash-commands.md).
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
@@ -42,12 +47,16 @@ vi.mock('../src/sillytavern/extension-runtime.js', () => ({
     debounce: callback => callback,
     debounce_timeout: { relaxed: 1 },
 }));
+vi.mock('../src/sillytavern/user.js', () => ({ accountPersonaNames: () => ['Wren'], getCurrentUserHandle: () => 'wren' }));
 vi.mock('../src/features/collections/index.js', () => ({
+    accountHandlesOf: () => new Set(['wren']),
+    isCollectionOfAccount: () => true,
     followChatRenameOfCollections: vi.fn(),
     migrateOldEnabledKeys: () => ({ migrated: 0 }),
     cleanupCorruptedCollections: vi.fn(),
     registerCollection: vi.fn(),
     setDeletedOrImportedCollectionCleanup: vi.fn(),
+    setEventBaseWindowsForExport: vi.fn(),
 }));
 vi.mock('../src/features/eventbase/index.js', () => ({
     clearCachesForDeletedOrImportedCollection: vi.fn(),
@@ -57,6 +66,7 @@ vi.mock('../src/features/eventbase/index.js', () => ({
     setEventBaseListeners: vi.fn(),
     synchronizeChat: vi.fn(),
     showNoCollectionInUse: vi.fn(),
+    windowsReadForExport: vi.fn(),
 }));
 vi.mock('../src/features/vector-backend/index.js', () => ({
     setInsertedCollectionRegistrar: vi.fn(),
@@ -73,7 +83,7 @@ vi.mock('../src/app/network-startup.js', () => ({
     runNetworkStartup: vi.fn(),
 }));
 vi.mock('../src/features/settings-panel/index.js', () => ({
-    mountSettingsPanel: (_containerId, settings) => { panel.settings = settings; },
+    mountSettingsPanel: (_containerId, settings, callbacks) => { panel.settings = settings; panel.callbacks = callbacks; },
     mountWandMenu: vi.fn(),
     refreshAutoSyncCheckbox: vi.fn(),
     scheduleManualConnectionNotice: (settings) => { panel.noticeSettings = settings; },
@@ -81,15 +91,25 @@ vi.mock('../src/features/settings-panel/index.js', () => ({
 vi.mock('../src/features/reply-lore/index.js', () => ({
     initializeReplyLore: vi.fn(),
 }));
+vi.mock('../src/features/slash-commands/index.js', () => ({
+    registerSlashCommands: vi.fn(),
+}));
 vi.mock('../src/features/public-api/index.js', () => ({
     announceCollectionInUseChanged: vi.fn(),
+    announceEntityLoreChanged: vi.fn(),
     announceEventBaseEventsRemoved: vi.fn(),
     announceEventBaseRunEnded: vi.fn(),
     announceLlmCallFinished: vi.fn(),
+    announceLoreBookChanged: vi.fn(),
     announcePublicApiReady: vi.fn(async () => {}),
     announcePurgedCollection: vi.fn(),
+    areWriteQuestionsSuppressed: vi.fn(),
     askMessageSources: vi.fn(),
+    askWriteGroupQuestion: vi.fn(),
+    denyWriteGroup: vi.fn(),
+    listWriteAnswers: vi.fn(),
     markOwnRequestWhenSwitchedOn: vi.fn(),
+    onWriteAnswersChange: vi.fn(),
     publishPublicApi: vi.fn(),
 }));
 vi.mock('../src/shared/chat-messages.js', async importOriginal => ({ ...(await importOriginal()), setMessageSource: vi.fn() }));
@@ -101,12 +121,16 @@ vi.mock('../src/features/lorebase/index.js', () => ({
     LORE_BUDGET_DEFAULT: 4000,
     PICK_LIMIT_DEFAULT: 6,
     initializeLoreBase: vi.fn(),
+    onLoreBookChange: vi.fn(),
     prepareLoreBesideRetrieval: vi.fn(async () => {}),
 }));
 vi.mock('../src/features/entity-lore/index.js', () => ({
-    ENTITY_LORE_SETTING: { enabled: 'entity_lore_enabled', writeAtEvents: 'entity_lore_write_at_events', rewriteEveryEvents: 'entity_lore_rewrite_every_events' },
-    REWRITE_EVERY_EVENTS: { default: 30 },
+    ENTITY_LORE_SETTING: { enabled: 'entity_lore_enabled', writeAtEvents: 'entity_lore_write_at_events', catchUpEveryEvents: 'entity_lore_catch_up_every_events' },
+    CATCH_UP_EVERY_EVENTS: { default: 30 },
     WRITE_AT_EVENTS: { default: 10 },
+    onEntityLoreChange: vi.fn(),
+    onEntityNameSplit: vi.fn(),
+    onEntityNamesMerged: vi.fn(),
     onEventBaseRunEnded: vi.fn(),
 }));
 vi.mock('../src/features/keyword-search/index.js', () => ({
@@ -291,6 +315,60 @@ describe('the mark on VectFox\'s own requests at start-up', () => {
         expect((await loadPage({})).extension_settings.vectfox.own_request_mark_enabled).toBe(false);
         expect((await loadPage({ own_request_mark_enabled: true })).extension_settings.vectfox.own_request_mark_enabled).toBe(true);
     });
+
+    it('starts Search memory on each reply on for an install that saved none, and keeps an install\'s saved switch', async () => {
+        expect((await loadPage({})).extension_settings.vectfox.should_search_eventbase_on_reply).toBe(true);
+        expect((await loadPage({ should_search_eventbase_on_reply: false })).extension_settings.vectfox.should_search_eventbase_on_reply).toBe(false);
+    });
+});
+
+describe("the PublicAPI page's writes card at start-up", () => {
+    beforeEach(() => {
+        vi.unstubAllGlobals();
+    });
+
+    it("hands the settings panel the public API's answers to other extensions' writes and its reader of Suppress all warnings", async () => {
+        await loadPage({});
+        const publicApi = await import('../src/features/public-api/index.js');
+        expect(panel.callbacks.publicApiWrites).toEqual({
+            listWriteAnswers: publicApi.listWriteAnswers,
+            denyWriteGroup: publicApi.denyWriteGroup,
+            askWriteGroupQuestion: publicApi.askWriteGroupQuestion,
+            onWriteAnswersChange: publicApi.onWriteAnswersChange,
+            areWriteQuestionsSuppressed: publicApi.areWriteQuestionsSuppressed,
+        });
+    });
+
+    it('starts Suppress all warnings off on a new install, and keeps an install\'s saved switch', async () => {
+        expect((await loadPage({})).extension_settings.vectfox.public_api_write_questions_suppressed).toBe(false);
+        expect((await loadPage({ public_api_write_questions_suppressed: true })).extension_settings.vectfox.public_api_write_questions_suppressed).toBe(true);
+    });
+});
+
+describe("LoreBase's changed books at start-up", () => {
+    beforeEach(() => {
+        vi.unstubAllGlobals();
+    });
+
+    it("hands LoreBase's notification of a changed book the public API's announcement, which sends it on as vectfox_lorebase_book_changed", async () => {
+        await loadPage({});
+        const { onLoreBookChange } = await import('../src/features/lorebase/index.js');
+        const { announceLoreBookChanged } = await import('../src/features/public-api/index.js');
+        expect(onLoreBookChange).toHaveBeenCalledWith(announceLoreBookChanged);
+    });
+});
+
+describe("Entity-Lore's changes at start-up", () => {
+    beforeEach(() => {
+        vi.unstubAllGlobals();
+    });
+
+    it("hands Entity-Lore's notification of a changed chat the public API's announcement, which sends it on as vectfox_entitylore_changed", async () => {
+        await loadPage({});
+        const { onEntityLoreChange } = await import('../src/features/entity-lore/index.js');
+        const { announceEntityLoreChanged } = await import('../src/features/public-api/index.js');
+        expect(onEntityLoreChange).toHaveBeenCalledWith(announceEntityLoreChanged);
+    });
 });
 
 describe('the message sources at start-up', () => {
@@ -303,5 +381,18 @@ describe('the message sources at start-up', () => {
         const { setMessageSource } = await import('../src/shared/chat-messages.js');
         const { askMessageSources } = await import('../src/features/public-api/index.js');
         expect(setMessageSource).toHaveBeenCalledWith(askMessageSources);
+    });
+});
+
+describe('the slash commands at start-up', () => {
+    beforeEach(() => {
+        vi.unstubAllGlobals();
+    });
+
+    it('registers VectFox\'s slash commands once', async () => {
+        const { registerSlashCommands } = await import('../src/features/slash-commands/index.js');
+        registerSlashCommands.mockClear();
+        await loadPage({});
+        expect(registerSlashCommands).toHaveBeenCalledTimes(1);
     });
 });

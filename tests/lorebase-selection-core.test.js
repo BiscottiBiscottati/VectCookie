@@ -2,14 +2,15 @@
  * LoreBase's selection screen, the pure rules (src/features/lorebase/lorebase-selection-core.js, plan §5.2 of
  * InternalProject/Vectfox/plans/executed/lorebook-semantic-overhaul-passage-index.md): the rows and their badges, the books
  * offered, the categories, the filters, the ticks, what the bulk bar and a category's toggle select, the entries new
- * since the book was last opened, the footer and the pinnable sections.
+ * since the book was last opened, and the footer.
  */
 import { describe, expect, it } from 'vitest';
 import {
-    BADGES, READINESS_CHOICES, bookChoices, categoryList, entryReadiness, filterRows, invertTicks, isEngineLike, liveSelection,
-    pinnableSections, selectionAfterBulk, selectionAfterCategory, selectionFooter, selectionRows, seenUidsOf, tickAllMatching, tickRange,
+    BADGES, READINESS_CHOICES, bookChoices, categoryList, entryReadiness, filterRows, invertTicks, isEngineLike, liveSelection, selectionAfterBulk,
+    selectionAfterCategory, selectionFooter, selectionRows, seenEntriesOf, tickAllMatching, tickRange,
 } from '../src/features/lorebase/lorebase-selection-core.js';
 import { estimatedTokens } from '../src/features/lorebase/lorebase-splitter.js';
+import { uidRunsOf } from '../src/features/lorebase/lorebase-uid-runs-core.js';
 
 const LONG_TEXT = 'The lighthouse keepers count the ships that pass the north cliff. '.repeat(90);
 const BOOK = {
@@ -74,10 +75,37 @@ describe("the screen's rows", () => {
     });
 
     it('marks the entries added since the book was last opened, and none on a first opening', () => {
-        expect(rowsOf({ selectedUids: [], seenUids: ['0', '1', '2', '3', '4', '5', '6', '7', '8'] }).filter(row => row.isNew).map(row => row.uid)).toEqual(['9']);
+        expect(rowsOf({ selectedUids: [], seenEntries: ['0-8'] }).filter(row => row.isNew).map(row => row.uid)).toEqual(['9']);
         expect(rowsOf({ selectedUids: [] }).some(row => row.isNew)).toBe(false);
         expect(selectionRows(BOOK, null).some(row => row.isNew)).toBe(false);
-        expect(seenUidsOf(BOOK)).toEqual(['0', '1', '2', '3', '4', '5', '6', '7', '8', '9']);
+        expect(seenEntriesOf(BOOK)).toEqual(['0', '1', '2', '3', '4', '5', '6', '7', '8', '9']);
+    });
+
+    it('marks as new exactly the entries a list of every uid seen would, for books of any shape', () => {
+        // The short form against the plain set of uids it stands for, over books with gaps, runs and uids of no number.
+        const bookOf = uids => ({ entries: Object.fromEntries(uids.map(uid => [uid, { uid, comment: '', key: [], content: '' }])) });
+        let state = 7;
+        const nextRandom = () => { state = (state * 1103515245 + 12345) % 2147483648; return state / 2147483648; };
+        const randomUids = () => {
+            const uids = [];
+            for (let uid = 0; uid < 40; uid += 1) if (nextRandom() < 0.6) uids.push(uid);
+            if (nextRandom() < 0.3) uids.push('harbor');
+            return uids;
+        };
+        for (let round = 0; round < 200; round += 1) {
+            const before = randomUids();
+            const now = bookOf(randomUids());
+            const seen = new Set(before.map(String));
+            const isNewByList = selectionRows(now, null).map(row => !seen.has(row.uid));
+            const isNewByShortForm = selectionRows(now, { selectedUids: [], seenEntries: uidRunsOf(seenEntriesOf(bookOf(before))) }).map(row => row.isNew);
+            expect(isNewByShortForm).toEqual(isNewByList);
+        }
+    });
+
+    it('reads a uid deleted and given again to a new entry before the next opening as seen, as a list of uids would', () => {
+        const bookOf = uids => ({ entries: Object.fromEntries(uids.map(uid => [uid, { uid, comment: '', key: [], content: '' }])) });
+        const seenEntries = uidRunsOf(seenEntriesOf(bookOf([0, 1, 2])));
+        expect(selectionRows(bookOf([0, 1, 2, 3]), { selectedUids: [], seenEntries }).map(row => row.isNew)).toEqual([false, false, false, true]);
     });
 });
 
@@ -129,7 +157,7 @@ describe('the filters', () => {
         expect(uids(filterRows(rows, { minimumTokens: 1000 }))).toEqual(['0']);
         expect(uids(filterRows(rows, { badge: BADGES.templateCode }))).toEqual(['9']);
         expect(uids(filterRows(rows, { badge: BADGES.keyless }))).toEqual(['3']);
-        const withNew = selectionRows(BOOK, { selectedUids: [], seenUids: ['0', '1'] });
+        const withNew = selectionRows(BOOK, { selectedUids: [], seenEntries: ['0-1'] });
         expect(uids(filterRows(withNew, { isNewOnly: true, category: '[Harbor]' }))).toEqual(['5', '6', '9']);
     });
 
@@ -206,32 +234,18 @@ describe('the ticks the bulk bar acts on', () => {
 
 describe('what the screen keeps and shows about the selection', () => {
     it("drops the uids of entries the book no longer holds", () => {
-        expect(liveSelection(BOOK, { selectedUids: ['1', '42', '9'] })).toEqual(['1', '9']);
-        expect(liveSelection(null, { selectedUids: ['1'] })).toEqual([]);
+        expect(liveSelection(BOOK, { selectedEntries: ['1', '9', '42'] })).toEqual(['1', '9']);
+        expect(liveSelection(null, { selectedEntries: ['1'] })).toEqual([]);
     });
 
     it('counts the entries LoreBase decides, the ready ones the pick reads, and the tokens their lines add to its table of contents', () => {
-        const record = { selectedUids: ['1', '3', '5', '8'] };
+        const record = { selectedEntries: ['1', '3', '5', '8'] };
         const isReady = () => true;
         expect(selectionFooter(BOOK, record, { isReady }))
             .toEqual({ decidedCount: 2, entryCount: 2, titleTokens: estimatedTokens('1. Tidewardens') + estimatedTokens('2. Fog Season') });
         expect(selectionFooter(BOOK, record, { isReady: entry => entry.uid === 3 }))
             .toEqual({ decidedCount: 2, entryCount: 1, titleTokens: estimatedTokens('1. Fog Season') });
         expect(selectionFooter(BOOK, record)).toEqual({ decidedCount: 2, entryCount: 0, titleTokens: 0 });
-        expect(selectionFooter(BOOK, { selectedUids: [] }, { isReady })).toEqual({ decidedCount: 0, entryCount: 0, titleTokens: 0 });
-    });
-
-    it('offers the section names of the entries the pick reads, most held first, and keeps a pinned name', () => {
-        const book = { entries: {
-            0: { uid: 0, comment: 'Wren', content: 'Intro line.\n[Speech]\nShort and dry.\n[Secrets]\nShe hides the map.' },
-            1: { uid: 1, comment: 'Orrin', content: '[Speech]\nSlow and kind.\n[History]\nKept the lamp for years.' },
-            2: { uid: 2, comment: 'Mara', content: '[Speech]\nQuick.' },
-        } };
-        expect(pinnableSections(book, { selectedUids: ['0', '1'], pinnedSections: ['Secrets', 'Spoilers'] })).toEqual([
-            { name: 'Speech', entryCount: 2, isPinned: false },
-            { name: 'History', entryCount: 1, isPinned: false },
-            { name: 'Secrets', entryCount: 1, isPinned: true },
-            { name: 'Spoilers', entryCount: 0, isPinned: true },
-        ]);
+        expect(selectionFooter(BOOK, { selectedEntries: [] }, { isReady })).toEqual({ decidedCount: 0, entryCount: 0, titleTokens: 0 });
     });
 });

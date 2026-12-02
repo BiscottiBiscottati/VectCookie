@@ -5,7 +5,8 @@
  * decides (loadDecidedEntries, the count the keys line reads), its saved selection when the book cannot be loaded,
  * whether it is locked to this chat or to the character it loads the book through, by the character's avatar file name,
  * in a group chat between replies each member's books with that member's lock, and whether its row offers Unlink: a
- * list Unlink takes books out of loads it. And the lock a key run
+ * list Unlink takes books out of loads it. And the entries of a book LoreBase decides in the open chat, by the
+ * selection in use here (decidedUidsHere, which Entity-Lore's links read). And the lock a key run
  * makes (§6.1 of InternalProject/Vectfox/plans/executed/lorebook-multi-vector.md): where, read as the run starts, and which of
  * the books it wrote keys for lock to that chat. And Add a lorebook (§6 of lorebook-multi-vector.md, L1 of
  * InternalProject/Vectfox/plans/entity-lore.md): the books the chat does not load, each added to this chat's own books,
@@ -78,7 +79,7 @@ const {
 } = await import('../src/sillytavern/world-info.js');
 const {
     ADD_TO_CHARACTER, ADD_TO_CHAT, addLoreBookToChat, addedChatBookNames, booksToAdd, chatBookLinks, chatBookLocks, chatBookNames,
-    keyRunLockPlace, lockKeyedBooks, newLoreSelectionHere, unlinkLoreBookFromChat, useLoreSelectionHere,
+    decidedUidsHere, keyRunLockPlace, lockKeyedBooks, newLoreSelectionHere, unlinkLoreBookFromChat, useLoreSelectionHere,
 } = await import('../src/features/lorebase/lorebase-chat-books.js');
 const { loreBaseBooksMarkup } = await import('../src/features/settings-panel/worldinfo-page-markup.js');
 const { oneSelectionRecord } = await import('./lorebase-book-record.js');
@@ -140,10 +141,10 @@ describe('chatBookLocks', () => {
     it('counts and locks the selection in use here, the chat lock before the character lock, and every selection with none', async () => {
         host.books['Harbor Atlas'] = bookWith(0, 1, 2);
         const harbor = recordOf({ selected: ['0'], characters: ['keeper-orrin.png'] });
-        harbor.selections.push({ id: 'second', name: 'Second', selectedUids: ['1', '2'], pinnedSections: [], lockedToChatIds: ['chat-harbor'], lockedToCharacterAvatars: [] });
+        harbor.selections.push({ id: 'second', name: 'Second', selectedEntries: ['1-2'], lockedToChatIds: ['chat-harbor'], lockedToCharacterAvatars: [] });
         const tide = recordOf({ selected: ['2'] });
         host.books['Tide Tables'] = bookWith(2, 3);
-        tide.selections.push({ id: 'second', name: 'Second', selectedUids: ['3'], pinnedSections: [], lockedToChatIds: [], lockedToCharacterAvatars: [] });
+        tide.selections.push({ id: 'second', name: 'Second', selectedEntries: ['3'], lockedToChatIds: [], lockedToCharacterAvatars: [] });
         host.settings.vectfox.lorebase_books = { 'Harbor Atlas': harbor, 'Tide Tables': tide };
 
         const both = [...ONE_SELECTION, { id: 'second', name: 'Second' }];
@@ -192,6 +193,22 @@ describe('chatBookLocks', () => {
     });
 });
 
+describe('the entries LoreBase decides in the open chat (decidedUidsHere)', () => {
+    it('names those of the selection in use here that LoreBase decides, and none for a book with no selection in use here', () => {
+        host.settings.vectfox.lorebase_books = {
+            'Harbor Atlas': recordOf({ selected: ['0', '1', '2'], chats: ['chat-harbor'] }),
+            'Tide Tables': recordOf({ selected: ['2'], chats: ['chat-other'] }),
+        };
+        const harbor = { entries: {
+            0: { uid: 0, content: 'The harbor bells.' }, 1: { uid: 1, content: 'Off.', disable: true }, 2: { uid: 2, content: 'Always sent.', constant: true },
+            3: { uid: 3, content: 'Not selected.' },
+        } };
+        expect(decidedUidsHere('Harbor Atlas', harbor)).toEqual(new Set(['0']));
+        expect(decidedUidsHere('Tide Tables', bookWith(2))).toEqual(new Set());
+        expect(decidedUidsHere('Voyage Log', null)).toEqual(new Set());
+    });
+});
+
 describe('the lock a key run makes', () => {
     const firstOf = bookName => host.settings.vectfox.lorebase_books[bookName].selections[0];
 
@@ -222,7 +239,7 @@ describe('the lock a key run makes', () => {
 
     it('leaves a book with more than one selection as the user set it', () => {
         const harbor = recordOf({ selected: ['0'] });
-        harbor.selections.push({ id: 'second', name: 'Second', selectedUids: ['1'], pinnedSections: [], lockedToChatIds: [], lockedToCharacterAvatars: [] });
+        harbor.selections.push({ id: 'second', name: 'Second', selectedEntries: ['1'], lockedToChatIds: [], lockedToCharacterAvatars: [] });
         host.settings.vectfox.lorebase_books = { 'Harbor Atlas': harbor };
         expect(lockKeyedBooks(keyRunLockPlace(), ['Harbor Atlas'])).toBeNull();
         expect(harbor.selections.map(selection => selection.lockedToChatIds)).toEqual([[], []]);
@@ -319,7 +336,7 @@ describe("the WorldInfo page's switcher", () => {
 
     beforeEach(() => {
         const harbor = recordOf({ selected: ['0', '1'], chats: ['chat-harbor'] });
-        harbor.selections.push({ id: 'second', name: 'Second', selectedUids: ['1'], pinnedSections: [], lockedToChatIds: [], lockedToCharacterAvatars: [] });
+        harbor.selections.push({ id: 'second', name: 'Second', selectedEntries: ['1'], lockedToChatIds: [], lockedToCharacterAvatars: [] });
         host.settings.vectfox.lorebase_books = { 'Harbor Atlas': harbor };
     });
 
@@ -332,19 +349,19 @@ describe("the WorldInfo page's switcher", () => {
 
     it('makes a new selection from the one in use, or the one named, and puts it in use in this chat', () => {
         const copy = newLoreSelectionHere('Harbor Atlas');
-        expect(copy).toMatchObject({ name: 'Harbor Atlas 2', selectedUids: ['0', '1'], lockedToChatIds: ['chat-harbor'] });
+        expect(copy).toMatchObject({ name: 'Harbor Atlas 2', selectedEntries: ['0-1'], lockedToChatIds: ['chat-harbor'] });
         expect(selectionsOf('Harbor Atlas')[0].lockedToChatIds).toEqual([]);
-        expect(newLoreSelectionHere('Harbor Atlas', 'second')).toMatchObject({ name: 'Harbor Atlas 3', selectedUids: ['1'], lockedToChatIds: ['chat-harbor'] });
+        expect(newLoreSelectionHere('Harbor Atlas', 'second')).toMatchObject({ name: 'Harbor Atlas 3', selectedEntries: ['1'], lockedToChatIds: ['chat-harbor'] });
     });
 
     it('makes a new selection locked nowhere with no chat open', () => {
         host.chatId = undefined;
-        expect(newLoreSelectionHere('Harbor Atlas')).toMatchObject({ name: 'Harbor Atlas 2', selectedUids: ['0', '1'], lockedToChatIds: [] });
+        expect(newLoreSelectionHere('Harbor Atlas')).toMatchObject({ name: 'Harbor Atlas 2', selectedEntries: ['0-1'], lockedToChatIds: [] });
     });
 
     // A book whose record its trash deleted, or never opened, has none to copy: its first is made, as Choose entries makes it.
     it("makes a book's first selection, named after it with nothing selected, and puts it in use in this chat, when it has none", () => {
-        expect(newLoreSelectionHere('Keeper Notes')).toMatchObject({ name: 'Keeper Notes', selectedUids: [], lockedToChatIds: ['chat-harbor'] });
+        expect(newLoreSelectionHere('Keeper Notes')).toMatchObject({ name: 'Keeper Notes', selectedEntries: [], lockedToChatIds: ['chat-harbor'] });
         expect(selectionsOf('Keeper Notes')).toHaveLength(1);
     });
 });
@@ -401,7 +418,7 @@ describe('Add a lorebook', () => {
         expect(addCharacterLorebook).toHaveBeenCalledWith('keeper-orrin.png', 'Voyage Log');
         expect(saveChatMetadataField).not.toHaveBeenCalled();
         expect(books()['Voyage Log'].selections).toHaveLength(1);
-        expect(firstOf('Voyage Log')).toMatchObject({ name: 'Voyage Log', selectedUids: [], lockedToChatIds: [], lockedToCharacterAvatars: ['keeper-orrin.png'] });
+        expect(firstOf('Voyage Log')).toMatchObject({ name: 'Voyage Log', selectedEntries: [], lockedToChatIds: [], lockedToCharacterAvatars: ['keeper-orrin.png'] });
         expect(booksToAdd().bookNames).toEqual([]);
     });
 

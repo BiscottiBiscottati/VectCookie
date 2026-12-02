@@ -27,7 +27,7 @@ import {
     showNoCollectionInUse, showStoryArcPage, storyArcPageMarkup, storyLinkPill, storyLinkStatusMarkup, wireStoryArcPage,
 } from '../eventbase/index.js';
 import { getHealthPillHtml, refreshHealthPill } from '../diagnostics/index.js';
-import { keyCallsAtOnceOf, loreBaseAccuracyOf, loreBudgetOf, pickLimitOf } from '../lorebase/index.js';
+import { keyCallsAtOnceOf } from '../lorebase/index.js';
 import { PANEL_TABS, panelNavMarkup, panelPageMarkup, vectfoxOffNoticeMarkup } from './panel-shell-markup.js';
 import { wireSettingsPanel } from './panel-shell.js';
 import { drawerLauncherMarkup } from './drawer-launcher-markup.js';
@@ -38,8 +38,10 @@ import { autoSyncCollectionMarkup, autoSyncPageMarkup, autoSyncStatusMarkup } fr
 import { corePageMarkup } from './core-page-markup.js';
 import { chatHistoryPageMarkup } from './chathistory-page-markup.js';
 import { publicApiPageMarkup } from './publicapi-page-markup.js';
+import { bindPublicApiWritesCard, refreshPublicApiWritesCard } from './publicapi-writes-card.js';
 import { ragPageMarkup } from './rag-page-markup.js';
 import { bindEntityLoreCard, refreshEntityLoreCard } from './entity-lore-card.js';
+import { bindLoreBaseAccuracy } from './lorebase-accuracy-setting.js';
 import { bindLoreBaseBooksCard, refreshLoreBaseBooks } from './lorebase-books-card.js';
 import { bindLoreBaseModelCard, refreshLoreBaseModelCard } from './lorebase-model-card.js';
 import { bindLoreBaseTester, refreshLoreBaseTester } from './lorebase-tester-card.js';
@@ -101,6 +103,8 @@ function panelMarkup() {
  * @param {object} callbacks - Object containing callback functions
  * @param {Function} callbacks.runNetworkStartup - Re-runs the off-box startup work (src/app/network-startup.js) when
  *     the master switch turns back on
+ * @param {object} callbacks.publicApiWrites - The public API's answers to other extensions' writes and its reader of
+ *     Suppress all warnings, for the PublicAPI page (bindPublicApiWritesCard)
  */
 export function mountSettingsPanel(containerId, settings, callbacks) {
     // Ensure extension_settings.vectfox exists before any UI event handlers fire
@@ -141,6 +145,7 @@ function panelTabsWithHooks() {
             },
             onClose: hideStoryArcPage,
         },
+        publicapi: { onOpen: refreshPublicApiWritesCard },
     };
     return PANEL_TABS.map(tab => ({ name: tab.name, ...hooks[tab.name] }));
 }
@@ -266,7 +271,6 @@ export async function refreshAutoSyncCheckbox(settings) {
     const $status = $('#VectFox_autosync_status');
 
     const { chatOwnCollections, getChatAutoSyncStatus } = await import('../eventbase/index.js');
-    const { isCollectionAutoSyncEnabled } = await import('../collections/index.js');
 
     // While VectFox is disabled this refresh only reads cached state: no backend call,
     // no diagnostics. It still runs so the checkbox matches the current chat — the
@@ -290,16 +294,13 @@ export async function refreshAutoSyncCheckbox(settings) {
     }
 
     // The chat's collection in use (collectionInUse, through getChatAutoSyncStatus): the switch shows its auto-sync.
-    // Metadata is keyed by registry-key form ("backend:id").
-    const isOnForChat = isCollectionAutoSyncEnabled(status.registryKey || status.collectionId);
+    const isOnForChat = status.isAutoSyncOn;
     $checkbox.prop('checked', isOnForChat);
 
-    // How far vectorization reaches: the live tip (max source_window_end + 1, kept current by
-    // the ingestion loop) before the marker, which stays where auto-sync was turned on. The
-    // marker stands in only while the tip cache is empty and the probe found no events.
-    const vectorizedCount = (typeof status.vectorizationTip === 'number')
-        ? status.vectorizationTip
-        : (typeof status.markerValue === 'number' ? status.markerValue : null);
+    // How far vectorization reaches (getChatAutoSyncStatus's readMessageCount): the live tip, kept current by the
+    // ingestion loop, before the marker, which stays where auto-sync was turned on and stands in only while the tip
+    // cache is empty and the probe found no events.
+    const vectorizedCount = status.readMessageCount;
     // Settle/commit lag: when fully synced, the active last turn is held back (it is already in
     // live context), so vectorization can sit one turn behind the chat without being a backlog.
     // See InternalProject/Vectfox/plans/executed/autosync-settle-lag.md.
@@ -312,7 +313,7 @@ export async function refreshAutoSyncCheckbox(settings) {
         isOnForChat,
         chatMessageCount: typeof status.chatMessageCount === 'number' ? status.chatMessageCount : null,
         vectorizedCount,
-        isLatestTurnSettling: status.state === 'fully-vectorized' && settleGap > 0,
+        isLatestTurnSettling: isVectFoxOn && status.state === 'fully-vectorized' && settleGap > 0,
         unfinishedWindowCount: status.unfinishedWindowCount,
     }));
 }
@@ -806,6 +807,8 @@ function bindSettingsEvents(settings, callbacks) {
             Object.assign(extension_settings.vectfox, settings);
             saveSettingsDebounced();
         });
+    // Suppress all warnings and the page load's answers to other extensions' writes.
+    bindPublicApiWritesCard(settings, callbacks.publicApiWrites);
 
     $('#VectFox_agentic_model')
         .val(settings.agent_model || '')
@@ -1004,10 +1007,10 @@ function bindSettingsEvents(settings, callbacks) {
             // one the user briefly clicked.
             await _refreshQdrantPluginAvailability();
 
-            // No feature is switched off on the standard backend: _vectraWriteQueues in
-            // src/features/vector-backend/standard.js serializes inserts per collection, so hedge,
-            // parallel-split and pipelined mode stay on. Hedge duplicates queue behind the primary instead
-            // of racing it, so a hedge helps less here than on Qdrant.
+            // The hedge and pipelined mode stay on with the standard backend: _vectraWriteQueues in
+            // src/features/vector-backend/standard.js serializes inserts per collection, so hedge
+            // duplicates queue behind the primary instead of racing it, and a hedge helps less here
+            // than on Qdrant.
             applyBackendHybridDefaults(settings.vector_backend);
             updateNativeHybridUI();
             log.lifecycle(`VectFox: Vector backend changed to ${settings.vector_backend}`);
@@ -1405,6 +1408,15 @@ function bindSettingsEvents(settings, callbacks) {
             saveSettingsDebounced();
         });
 
+    // Search memory on each reply: off, the reply step searches nothing and sends no memory block (eventbase-reply.js).
+    $('#VectFox_should_search_eventbase_on_reply')
+        .prop('checked', settings.should_search_eventbase_on_reply !== false)
+        .on('change', function() {
+            settings.should_search_eventbase_on_reply = $(this).prop('checked');
+            Object.assign(extension_settings.vectfox, settings);
+            saveSettingsDebounced();
+        });
+
     // Retrieval popups
     $('#VectFox_retrieval_popup_on_start')
         .prop('checked', settings.retrieval_popup_on_start || false)
@@ -1444,18 +1456,8 @@ function bindSettingsEvents(settings, callbacks) {
             saveSettingsDebounced();
         });
 
-    // A value the dropdown no longer offers shows as the choice it runs, High Accuracy (loreBaseAccuracyOf).
-    $('#VectFox_lorebase_accuracy')
-        .val(loreBaseAccuracyOf(settings.lorebase_accuracy))
-        .on('change', function() {
-            settings.lorebase_accuracy = String($(this).val());
-            Object.assign(extension_settings.vectfox, settings);
-            saveSettingsDebounced();
-        });
-    // Fast and Cheap [Jev]'s Lore budget: the most tokens Jev's picks send a reply, read by each reply as it starts.
-    bindNumberSetting(settings, { id: 'VectFox_lorebase_lore_budget_tokens', key: 'lorebase_lore_budget_tokens', initial: loreBudgetOf(settings.lorebase_lore_budget_tokens), isInteger: true });
-    // High Accuracy's Pick limit: the most entries the pick names, read by each reply as it starts.
-    bindNumberSetting(settings, { id: 'VectFox_lorebase_pick_limit', key: 'lorebase_pick_limit', initial: pickLimitOf(settings.lorebase_pick_limit), isInteger: true });
+    // LoreBase's Accuracy, and the Pick limit and Lore budget each choice starts from.
+    bindLoreBaseAccuracy(settings);
     // The model card's setup notice and Vectors line, drawn again as its controls change and as the page opens.
     bindLoreBaseModelCard(settings);
 
@@ -1631,20 +1633,6 @@ function bindSettingsEvents(settings, callbacks) {
         .prop('checked', settings.eventbase_disable_pipeline ?? false)
         .on('change', function() {
             settings.eventbase_disable_pipeline = $(this).prop('checked');
-            Object.assign(extension_settings.vectfox, settings);
-            saveSettingsDebounced();
-        });
-
-    // Group embedding-call toggle (default unchecked = parallel-split per item).
-    // Checked = legacy batched POST. Path-agnostic — affects both EventBase ingestion
-    // and document vectorization via the shared insertVectorItems entry point.
-    // UI lives on the Core page → Embedding card (the setting's actual scope).
-    // Skipped automatically for local providers (Ollama uses batch=1 per item;
-    // rate-limit forces serial via dynamicRateLimiter).
-    $('#VectFox_vector_group_embedding_call')
-        .prop('checked', !!settings.vector_group_embedding_call)
-        .on('change', function() {
-            settings.vector_group_embedding_call = $(this).prop('checked');
             Object.assign(extension_settings.vectfox, settings);
             saveSettingsDebounced();
         });

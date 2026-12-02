@@ -58,6 +58,7 @@ async function _invalidateCorpusStats(collectionId, reason) {
     }
 }
 import { retry } from '../../shared/retry.js';
+import { waitUnlessAborted } from '../../shared/abortable-wait.js';
 import {
     RETRY_MAX_ATTEMPTS,
     RETRY_INITIAL_DELAY_MS,
@@ -98,14 +99,19 @@ export class DynamicRateLimiter {
      * @param {string} [label] Optional source tag for the "rate limit reached" log
      *   (e.g. 'embedding', 'extraction', 'agent') so logs are distinguishable now
      *   that more than one limiter instance exists.
+     * @param {AbortSignal|null} [abortSignal] A stop: it ends a wait for the limit at once, with an
+     *   AbortError, and a stopped call takes no place in the window.
      * @returns {Promise<any>} Result of the function
      */
-    async execute(fn, settings, label = '') {
+    async execute(fn, settings, label = '', abortSignal = null) {
         const maxCalls = settings.rate_limit_calls || 0; // 0 = disabled
         const intervalMs = (settings.rate_limit_interval || 60) * 1000;
 
         if (maxCalls <= 0) {
             return await fn();
+        }
+        if (abortSignal?.aborted) {
+            throw Object.assign(new Error('Stopped by user while waiting for the rate limit'), { name: 'AbortError' });
         }
 
         // Clean up old timestamps
@@ -119,11 +125,11 @@ export class DynamicRateLimiter {
 
             if (waitTime > 0) {
                 log.verbose(`VectFox: Rate limit reached${label ? ` [${label}]` : ''}. Waiting ${Math.round(waitTime / 1000)}s...`);
-                await new Promise(resolve => setTimeout(resolve, waitTime + 100)); // Add small buffer
+                await waitUnlessAborted(waitTime + 100, abortSignal); // Add small buffer
             }
 
-            // Recursive call to re-check
-            return this.execute(fn, settings, label);
+            // Recursive call to re-check, which also ends a wait a stop cut short
+            return this.execute(fn, settings, label, abortSignal);
         }
 
         // Add timestamp and execute
@@ -469,34 +475,19 @@ export async function insertVectorItems(collectionId, items, settings, onProgres
         // batched with it. The embedding API rate limit does not apply to them: it guards
         // a provider's request quota, and a local server has none.
         // API-based sources, a Custom profile's server included, send up to insert_batch_size
-        // items per request; how the server embeds a batch per provider is in Doc/dev_helper.md §6.
+        // items per request; how the server embeds a batch per provider is in Doc/technical/dev_helper.md, "How Similharity embeds 1 insert".
         const localGpuSources = new Set(['transformers', 'ollama', 'llamacpp', 'koboldcpp']);
         const isLocalGpuSource = localGpuSources.has(settings.embedding_provider);
         const configuredBatchSize = settings.insert_batch_size || 50;
         const hasRateLimit = !isLocalGpuSource && settings.rate_limit_calls > 0;
 
-        // Parallel-split insert — see InternalProject/Vectfox/plans/executed/embedding-resilience-hedge-and-diagnostics.md §5.
-        // Runs only when `vector_group_embedding_call` (default checked) is unchecked, the
-        // provider is not local, and the embedding API rate limit is off — the rate limit
-        // needs serial execution through dynamicRateLimiter. Each item then becomes its own
-        // embedding+insert POST, fired in parallel waves: when ONE upstream worker is stuck
-        // (SiliconFlow, vLLM-the-software) or ONE routing decision is bad (OpenRouter), the
-        // stuck item retries in isolation while the rest finish normally. Checked, each
-        // batch of up to insert_batch_size items is ONE POST — fewer HTTP calls, but ONE
-        // stuck item hangs the WHOLE batch. The setting applies to every caller of
-        // insertVectorItems: EventBase ingestion, Chunk Visualizer saves and collection imports alike.
-        const groupEmbeddingCall = settings?.vector_group_embedding_call === true;
-        const shouldParallelSplit = (
-            !groupEmbeddingCall
-            && !isLocalGpuSource
-            && !hasRateLimit
-            && items.length > 1
-        );
-
-        const BATCH_SIZE = (isLocalGpuSource || shouldParallelSplit) ? 1 : configuredBatchSize;
+        // A smaller insert_batch_size is the rescue on a bad provider day: a smaller request comes
+        // back sooner, and a text that fails takes fewer others with it. Doc/technical/dev_helper.md,
+        // "Embedding calls that don't get stuck", has the trade-offs.
+        const BATCH_SIZE = isLocalGpuSource ? 1 : configuredBatchSize;
         const batches = chunkArray(items, BATCH_SIZE);
 
-        log.verbose(`VectFox: Processing ${items.length} items in ${batches.length} batch(es) of up to ${BATCH_SIZE}${hasRateLimit ? ` with rate limit (Max ${settings.rate_limit_calls} calls / ${settings.rate_limit_interval}s)` : ''}${shouldParallelSplit ? ` [parallel-split: ${batches.length} concurrent POSTs in waves of up to 16]` : ''}`);
+        log.verbose(`VectFox: Processing ${items.length} items in ${batches.length} batch(es) of up to ${BATCH_SIZE}${hasRateLimit ? ` with rate limit (Max ${settings.rate_limit_calls} calls / ${settings.rate_limit_interval}s)` : ''}`);
 
         if (abortSignal?.aborted) throw Object.assign(new Error('Vectorization stopped by user'), { name: 'AbortError' });
 
@@ -517,10 +508,8 @@ export async function insertVectorItems(collectionId, items, settings, onProgres
             log.lifecycle(`VectFox: hedge enabled — threshold ${hedgeAfterMs}ms, max ${HEDGE_MAX_COUNT} hedges, total budget ${((HEDGE_MAX_COUNT + 1) * hedgeAfterMs) / 1000}s per insert call`);
         }
 
-        // Factored-out per-batch retry+log closure shared by serial and parallel paths.
-        // Each invocation gets its OWN attempt counter and timing — under parallel-split
-        // the per-item logs interleave but each line carries `batch X/Y` so they remain
-        // attributable.
+        // One batch's retries and logs: each batch gets its own attempt counter and timing, and
+        // each line carries `batch X/Y`.
         const makeProcessBatch = (batch, batchIdx, batchItemCount) => async () => {
             let attemptCount = 0;
             await retry(async () => {
@@ -569,60 +558,19 @@ export async function insertVectorItems(collectionId, items, settings, onProgres
             }, RETRY_CONFIG);
         };
 
-        if (shouldParallelSplit) {
-            // Parallel waves of up to MAX_PARALLEL concurrent inserts. Each batch is 1
-            // item with its own RETRY_CONFIG budget. Promise.allSettled lets all in-flight
-            // finish even if one fails — successful ones are durable in Qdrant. If any
-            // failed after retries, throw composite so the coordinator marks the WHOLE
-            // batch failed (windows stay unmarked; resume re-extracts and hash-deterministic
-            // upsert idempotently re-inserts the already-durable items).
-            const MAX_PARALLEL = 16;
-            for (let wave = 0; wave < batches.length; wave += MAX_PARALLEL) {
-                const slice = batches.slice(wave, wave + MAX_PARALLEL);
-                const results = await Promise.allSettled(
-                    slice.map((batch, idx) => {
-                        const processBatch = makeProcessBatch(batch, wave + idx + 1, batch.length);
-                        return processBatch();
-                    }),
-                );
-                const failed = results.filter(r => r.status === 'rejected');
-                if (failed.length > 0) {
-                    const sample = failed[0].reason;
-                    // Hedge-fatal propagation: if ANY of the wave's failures hit hedge-fatal
-                    // (a race past its first slot with every attempt failed or hung), the upstream is
-                    // genuinely broken for our payload. Propagating isHedgeFatal lets the
-                    // outer _insertWithRetry (eventbase-workflow.js) stop instead of re-running
-                    // a wave that is certain to fail the same way: without it, the composite
-                    // Error would hide the flag and the outer retry would run the whole
-                    // hedged wave 3 times, ~36 minutes in all.
-                    const anyHedgeFatal = failed.some(f => f.reason?.isHedgeFatal === true);
-                    const composite = new Error(
-                        `VectFox: ${failed.length}/${slice.length} parallel inserts in wave failed — first failure: ${sample?.name || 'Error'}: ${sample?.message || sample}`,
-                    );
-                    if (anyHedgeFatal) {
-                        composite.name = 'HedgeFatalError';
-                        composite.isHedgeFatal = true;
-                    }
-                    throw composite;
-                }
-                if (onProgress) {
-                    onProgress(Math.min(wave + slice.length, items.length), items.length);
-                }
-            }
-        } else {
-            // Existing serial path — preserves rate-limited and local-GPU semantics.
-            for (let i = 0; i < batches.length; i++) {
-                const processBatch = makeProcessBatch(batches[i], i + 1, batches[i].length);
-                if (hasRateLimit) {
-                    await dynamicRateLimiter.execute(processBatch, settings);
-                } else {
-                    await processBatch();
-                }
-                if (onProgress) {
-                    const embeddedCount = (i + 1) * BATCH_SIZE;
-                    const actualEmbedded = Math.min(embeddedCount, items.length);
-                    onProgress(actualEmbedded, items.length);
-                }
+        // Every POST takes one call of the embedding API rate limit when one is set, and a wait for
+        // the limit ends when the run is stopped.
+        const sendRequest = processBatch => (hasRateLimit
+            ? dynamicRateLimiter.execute(processBatch, settings, 'embedding', abortSignal)
+            : processBatch());
+
+        // One POST at a time.
+        for (let i = 0; i < batches.length; i++) {
+            await sendRequest(makeProcessBatch(batches[i], i + 1, batches[i].length));
+            if (onProgress) {
+                const embeddedCount = (i + 1) * BATCH_SIZE;
+                const actualEmbedded = Math.min(embeddedCount, items.length);
+                onProgress(actualEmbedded, items.length);
             }
         }
 
@@ -748,7 +696,7 @@ export async function searchCollectionsTogether(collectionIds, searchTexts, topK
  * @returns {Promise<{ hashes: number[], metadata: object[]}>} - Hashes and metadata of the results
  */
 export async function queryCollection(collectionId, searchText, topK, settings, queryVector = null) {
-    // Canonical routing (Doc/collection_helper.md): resolveBackendForCollection accepts either form
+    // Canonical routing (Doc/technical/collection_helper.md): resolveBackendForCollection accepts either form
     //   (registry-key "backend:id" or bare ID) and returns the backend label
     //   plus the BARE collectionId for downstream calls. Falls back to
     //   getBackend(settings) only when BOTH resolution paths fail, which
@@ -1065,6 +1013,20 @@ export async function purgeVectorIndex(collectionId, settings) {
 export async function listChunks(collectionId, settings, options = {}) {
     const backend = await getBackend(settings);
     return await backend.listChunks(collectionId, settings, options);
+}
+
+/**
+ * One point of a collection as the backend holds it now, for a write that must build on what is stored at that
+ * moment rather than on an older read.
+ * @param {string} collectionId - Collection ID
+ * @param {number|string} hash - The point's hash
+ * @param {object} settings - VectFox settings
+ * @returns {Promise<{hash: number, text: string, metadata: object}|null>} null when the collection holds no point of
+ *   that hash, or the Standard backend could not read it (its getChunk logs why)
+ */
+export async function getChunk(collectionId, hash, settings) {
+    const backend = await getBackend(settings);
+    return await backend.getChunk(collectionId, hash, settings);
 }
 
 /**

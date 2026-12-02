@@ -1,15 +1,18 @@
 /**
  * getChatAutoSyncStatus — the backend probe a passive refresh skips, and the collection it reports on.
  *
- * The auto-sync status feeds the Chat Auto-Sync checkbox + LED. Its one backend
- * call is the vectorization-tip probe (ensureVectorizationTip), which runs on a cold
- * or far-behind tip. The panel refreshes this status on every chat change, including
- * while VectFox is disabled — and a disabled VectFox must not call the backend. These
- * tests lock in that `shouldProbeBackend: false` reads only the cached tip while the
- * default probes; that the collection is the one route's answer (collectionInUse);
+ * The auto-sync status feeds the Chat Auto-Sync checkbox + LED. Its backend calls are
+ * the listing of the collection's events (loadEventWindows) and the vectorization-tip
+ * probe (ensureVectorizationTip), on a cold or far-behind tip. The panel refreshes this
+ * status on every chat change, including while VectFox is disabled — and a disabled
+ * VectFox must not call the backend. These tests lock in that `shouldProbeBackend: false`
+ * lists nothing and reads only the cached tip while the default lists and probes; that
+ * the collection is the one route's answer (collectionInUse);
  * that a chat with collections but none in use is told from one with none, with why
- * (§2.2 and D18 of vectfox-multi-collection-per-chat.md); and that a run on such a
- * chat writes nothing.
+ * (§2.2 and D18 of vectfox-multi-collection-per-chat.md); that a run on such a
+ * chat writes nothing; and that a collection in use comes with its name, its auto-sync
+ * and how far EventBase has read, as the AutoSync page and /vf-status read them (§3.2 of
+ * slash-commands.md).
  *
  * eventbase-workflow.js transitively imports ST modules that don't resolve under
  * vitest, so the whole graph is stubbed. Same harness as eventbase-settle-lag.test.js.
@@ -42,6 +45,7 @@ vi.mock('../src/features/eventbase/eventbase-store.js', () => ({
     readEventBaseProgress: vi.fn(() => ({})), getAutoSyncMarker: vi.fn(), autoSyncFirstWindowStart: vi.fn(() => 0),
     getVectorizationTip: mocks.getVectorizationTip, setVectorizationTip: vi.fn(),
     ensureVectorizationTip: mocks.ensureVectorizationTip, shouldUseTipFallback: vi.fn(),
+    loadEventWindows: vi.fn(async () => ({ isRead: true })), hasReadWindows: vi.fn(() => false),
 }));
 // The one route: the chat's collection in use, or why there is none; the run target is the one in use.
 vi.mock('../src/features/eventbase/eventbase-chat-collections.js', () => ({
@@ -55,7 +59,7 @@ vi.mock('../src/features/eventbase/eventbase-retrieval.js', () => ({ retrieveEve
 vi.mock('../src/features/eventbase/agentic-retrieval.js', () => ({ retrieveEventsForTurn: vi.fn() }));
 vi.mock('../src/features/eventbase/eventbase-injection.js', () => ({ formatEventsForInjectionDetailed: vi.fn() }));
 vi.mock('../src/features/collections/collection-metadata.js', () => ({
-    isCollectionEnabled: vi.fn(), isCollectionActiveForContextAnyKey: vi.fn(), setCollectionLock: vi.fn(), setCollectionMeta: vi.fn(),
+    isCollectionEnabled: vi.fn(), isCollectionActiveHere: vi.fn(), setCollectionLock: vi.fn(), setCollectionMeta: vi.fn(),
 }));
 vi.mock('../src/shared/progress-tracker.js', () => ({ progressTracker: {} }));
 vi.mock('../src/sillytavern/log.js', () => ({ log: { lifecycle: vi.fn(), verbose: vi.fn(), trace: vi.fn(), warn: vi.fn(), error: vi.fn(), enabled: () => false } }));
@@ -98,6 +102,18 @@ describe('getChatAutoSyncStatus — a chat with none of its collections in use (
         mocks.collectionInUse.mockReturnValue(NONE_IN_USE);
         await expect(runEventBaseIngestion({ messages: [{ mes: 'm0' }], chatUUID: 'uuid-1', settings: {} }))
             .rejects.toThrow('EventBase: No collection is in use in this chat, so EventBase writes nothing here.');
+    });
+});
+
+describe('getChatAutoSyncStatus — the backend calls a passive refresh skips', () => {
+    it('lists the collection\'s events by default, and nothing when probing is off', async () => {
+        const { loadEventWindows } = await import('../src/features/eventbase/eventbase-store.js');
+        loadEventWindows.mockClear();
+        await getChatAutoSyncStatus({});
+        expect(loadEventWindows).toHaveBeenCalledWith('qdrant:vf_eventbase_c1', {});
+        loadEventWindows.mockClear();
+        await getChatAutoSyncStatus({}, { shouldProbeBackend: false });
+        expect(loadEventWindows).not.toHaveBeenCalled();
     });
 });
 
@@ -145,6 +161,24 @@ describe('getChatAutoSyncStatus — the collection it reports on', () => {
     it('is the open chat\'s collection in use, from the one route', async () => {
         await getChatAutoSyncStatus({});
         expect(mocks.collectionInUse).toHaveBeenCalledWith({}, { chatUUID: 'uuid-1', chatId: 'chat-1' });
+    });
+
+    it('carries its name, its auto-sync and how far EventBase has read: the tip, else the marker, else nothing known', async () => {
+        mocks.collectionInUse.mockReturnValue({
+            collection: { collectionId: 'vf_eventbase_c1', registryKey: 'qdrant:vf_eventbase_c1', name: 'Harbor Keeper', isAutoSyncOn: true },
+            reason: null, collections: [], lockedElsewhere: [],
+        });
+        expect(await getChatAutoSyncStatus({})).toMatchObject({ collectionName: 'Harbor Keeper', isAutoSyncOn: true, readMessageCount: 4 });
+        const { getAutoSyncMarker } = await import('../src/features/eventbase/eventbase-store.js');
+        mocks.getVectorizationTip.mockReturnValue(undefined);
+        getAutoSyncMarker.mockReturnValue(3);
+        try {
+            expect((await getChatAutoSyncStatus({}, { shouldProbeBackend: false })).readMessageCount).toBe(3);
+            getAutoSyncMarker.mockReturnValue(undefined);
+            expect((await getChatAutoSyncStatus({}, { shouldProbeBackend: false })).readMessageCount).toBeNull();
+        } finally {
+            getAutoSyncMarker.mockReset();
+        }
     });
 });
 

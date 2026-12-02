@@ -20,7 +20,7 @@ import {
     getCollectionListing,
     getCollectionMeta,
     registerCollection,
-    isCollectionActiveForContextAnyKey,
+    isCollectionActiveHere,
     removeCollectionLock,
     setCollectionMeta,
     fetchPortableChunks,
@@ -29,7 +29,7 @@ import {
 import { purgeVectorIndex } from '../vector-backend/index.js';
 import { getModelFromSettings } from '../embedding/index.js';
 import { sharedCollectionsLockedHere, useChatCollection } from './eventbase-chat-collections.js';
-import { markWindowExtracted, readEventBaseProgress, setVectorizationTip, getCollectionWindowSize, setCollectionWindowSize } from './eventbase-store.js';
+import { loadEventWindows, markWindowExtracted, setVectorizationTip, getCollectionWindowSize, setCollectionWindowSize, windowsReadOf } from './eventbase-store.js';
 import { hashSourceMessage } from './eventbase-message-hash.js';
 import {
     measureSharedPrefix,
@@ -57,17 +57,17 @@ import { log } from '../../sillytavern/log.js';
  * Find the collection this chat can fork its EventBase from.
  *
  * Only branches and checkpoints qualify — SillyTavern sets `main_chat` in their
- * metadata. Only a collection in use is read (D18 of vectfox-multi-collection-per-chat.md):
- * first, of the current persona's EventBase collections of other chats on the current
- * backend locked to the parent chat (`main_chat`), the one whose window records share the
- * most of this chat's messages (no backend reads); when that finds nothing, each EventBase
- * collection of another chat locked to this chat, read and matched by its events' stored
- * source hashes. Collections holding the shared messages that are not in use in the parent
- * chat are never read, and `problem` says so.
+ * metadata. First, of the current persona's EventBase collections of other chats on the
+ * current backend, each one's events loaded once a page load (loadEventWindows), the one
+ * locked to the parent chat (`main_chat`) whose windows read share the most of this chat's
+ * messages; when that finds nothing, each EventBase collection of another chat locked to
+ * this chat, read and matched by its events' stored source hashes. A collection holding the
+ * shared messages that is not locked to the parent chat is never copied from, and `problem`
+ * says so.
  *
  * @param {object} settings - extension_settings.vectfox
  * @returns {Promise<{source: EventBaseForkSource|null, problem: string|null}>} source null when nothing can be forked;
- *   problem: why, when the parent's collections hold the shared messages but none is in use there
+ *   problem: why, when another chat's collections hold the shared messages but none is locked to the parent chat
  */
 export async function findEventBaseForkSource(settings) {
     const nothing = { source: null, problem: null };
@@ -91,9 +91,14 @@ export async function findEventBaseForkSource(settings) {
         .map(entry => ({
             registryKey: entry.registryKey,
             collectionId: entry.collectionId,
-            windowFingerprints: readEventBaseProgress(entry.registryKey).extractedWindows ?? [],
-            isLockedToParentChat: isCollectionActiveForContextAnyKey([entry.registryKey, entry.collectionId], { chatId: parentChatId }),
+            isLockedToParentChat: isCollectionActiveHere(entry.registryKey, { chatId: parentChatId }),
         }));
+    // Each candidate's windows read: its record's and those its events show, which one it cannot read lacks.
+    for (const candidate of candidates) {
+        const eventWindows = await loadEventWindows(candidate.registryKey, settings);
+        if (!eventWindows.isRead) log.warn(`[EventBase][fork] ${candidate.collectionId}: its events could not be read (${eventWindows.problem}), so only its record's windows rank it`);
+        candidate.windowFingerprints = windowsReadOf(candidate.registryKey);
+    }
     const [best] = rankForkSourcesFromWindowRecords(candidates.filter(candidate => candidate.isLockedToParentChat), branchHashes);
     if (best) {
         log.lifecycle(`[EventBase][fork] source from window record: ${best.collectionId}, shares ${best.sharedPrefixLength}/${messages.length} messages (${best.coveredWindowCount} windows)`);
@@ -216,7 +221,7 @@ export async function forkEventBaseFromSource(settings, source) {
         useChatCollection(targetRegistryKey, { chatId });
         for (const shared of sharedCollectionsLockedHere({ chatUUID, chatId }).otherChats) {
             if (shared.collectionId !== source.collectionId) continue;
-            for (const lockKey of [shared.registryKey, shared.collectionId]) removeCollectionLock(lockKey, chatId);
+            removeCollectionLock(shared.registryKey, chatId);
         }
 
         const { tip, sourceHashLists } = summarizeCopiedWindows(copiedChunks);

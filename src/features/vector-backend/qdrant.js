@@ -386,7 +386,7 @@ export class QdrantBackend extends VectorBackend {
         }
         try {
             if (!insertedCollectionRegistrar) throw new Error('no registrar set: index.js calls setInsertedCollectionRegistrar() at startup');
-            // The canonical registry-key form ("backend:id") — see Doc/collection_helper.md
+            // The canonical registry-key form ("backend:id") — see Doc/technical/collection_helper.md
             // (storage-key convention). A bare collectionId would leave a duplicate registry
             // entry that the DB Browser shows as a phantom "VECTRA"-badged 0-chunk orphan,
             // because no prefix defaults to the standard backend in the badge logic.
@@ -773,9 +773,8 @@ export class QdrantBackend extends VectorBackend {
     /**
      * Check if this backend supports the Similharity server-side hybrid path.
      *
-     * Current implementation uses backend-side dense vector search plus plugin-
-     * side keyword/text matching and fusion. It is native/server-side within this
-     * architecture, but not necessarily Qdrant named sparse-vector hybrid.
+     * It does: hybridQuery sends Qdrant its own dense and sparse (BM25) search, fused by RRF
+     * on the Qdrant server (A3 in Doc/technical/hybrid-backend-comparison.md).
      *
      * @returns {boolean}
      */

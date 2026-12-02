@@ -4,12 +4,13 @@
  * LoreBase cannot decide (SillyTavern keeps it its own, or it is empty), why; the books the screen offers; the categories the comment prefixes make; the filters;
  * where a selected entry stands with its keys and vectors;
  * the ticks the bulk bar acts on; what the bar and a category's toggle select; the entries new since the book was last
- * opened; the footer's count and title tokens; and the section names a book can pin. Pure: no SillyTavern, no DOM.
+ * opened; and the footer's count and title tokens. Pure: no SillyTavern, no DOM.
  */
 import { contentsLine } from './lorebase-pick-core.js';
 import { decidedEntries, undecidableReasonOf } from './lorebase-reply-core.js';
-import { hasTemplateCode } from './lorebase-review-core.js';
-import { INTRO_SECTION, entryCategory, entryTitle, estimatedTokens, splitEntry } from './lorebase-splitter.js';
+import { selectedUidsOf } from './lorebase-selections-core.js';
+import { entryCategory, entryTitle, estimatedTokens } from './lorebase-splitter.js';
+import { runsHoldUid } from './lorebase-uid-runs-core.js';
 
 /** The badges a row can carry, in the order the screen lists them. */
 export const BADGES = Object.freeze({
@@ -29,7 +30,7 @@ const ENGINE_LIKE_BADGES = new Set([BADGES.enginePrefix, BADGES.machineKey, BADG
 const ENGINE_PREFIX = /^\s*\[(?:mvu_|initvar)/i;
 const MVU_HELPER_CALL_BLOCK = /\[(?:PRE|POST|llmshare)\]/;
 const TEMPLATE_BLOCK = /<%[\s\S]*?%>/g;
-// An entry this size is cut into several parts, and its review leaves out the most.
+// An entry this size takes a quarter of the default Lore budget or more, as it goes in whole.
 const LONG_ENTRY_TOKENS = 1000;
 // An entry at least this share template code is a template, not lore.
 const MOSTLY_CODE_SHARE = 0.5;
@@ -52,6 +53,9 @@ function isCodeKey(key) {
     const digits = key.match(/\p{N}/gu) ?? [];
     return digits.length > 0 && digits.length * 2 >= characters.length;
 }
+
+// Template code opens with <%, as ST-Prompt-Template writes it.
+const hasTemplateCode = content => String(content ?? '').includes('<%');
 
 function templateCodeShare(content) {
     const codeLength = (content.match(TEMPLATE_BLOCK) ?? []).reduce((total, block) => total + block.length, 0);
@@ -114,14 +118,14 @@ export function isEngineLike(row) {
 /**
  * The screen's rows for a book, in the book's own order.
  * @param {{entries?: object}|null} book - As loadWorldInfo returns it
- * @param {{selectedUids: string[], seenUids?: string[]}|null} shown - The selection shown's entries, and the entries the
- *   book's record saw it hold when the screen last opened it
+ * @param {{selectedUids: string[], seenEntries?: string[]}|null} shown - The uids of the selection shown's entries,
+ *   and the entries the book's record saw it hold when the screen last opened it, as uid runs
  * @returns {SelectionRow[]}
  */
 export function selectionRows(book, shown) {
     const selected = new Set(shown?.selectedUids ?? []);
     // A book never opened on the screen has no record of what was there, so nothing in it counts as new.
-    const seen = Array.isArray(shown?.seenUids) ? new Set(shown.seenUids) : null;
+    const seenEntries = Array.isArray(shown?.seenEntries) ? shown.seenEntries : null;
     return Object.values(book?.entries ?? {}).map(entry => {
         const uid = String(entry.uid);
         const content = String(entry.content ?? '');
@@ -138,7 +142,7 @@ export function selectionRows(book, shown) {
             badges: badgesOf(entry, { content, tokens, keys }),
             undecidableReason: undecidableReasonOf(entry),
             isDisabled: Boolean(entry.disable),
-            isNew: seen !== null && !seen.has(uid),
+            isNew: seenEntries !== null && !runsHoldUid(seenEntries, uid),
             isSelected: selected.has(uid),
             searchText: [title, entry.comment || '', ...keys, ...secondaryKeys, content].join('\n').toLowerCase(),
         };
@@ -337,20 +341,22 @@ export function selectionAfterCategory(selectedUids, rows, category, isOn) {
 /**
  * A selection's entries without the uids of those the book no longer holds.
  * @param {{entries?: object}|null} book
- * @param {{selectedUids: string[]}|null} selection
+ * @param {{selectedEntries: string[]}|null} selection
  * @returns {string[]}
  */
 export function liveSelection(book, selection) {
     const held = new Set(Object.values(book?.entries ?? {}).map(entry => String(entry.uid)));
-    return (selection?.selectedUids ?? []).filter(uid => held.has(uid));
+    return selectedUidsOf(selection).filter(uid => held.has(uid));
 }
 
 /**
- * The uids a book holds now, which the record keeps when the screen opens it, so later entries show as new.
+ * The entries a book holds now, as uid runs (uidRunsOf), as its record keeps them when the screen opens it, so an
+ * entry added later shows as new. An entry deleted and another added in its uid before the next opening reads as
+ * seen, as with any record of uids alone.
  * @param {{entries?: object}|null} book
- * @returns {string[]}
+ * @returns {string[]} The book's entry uids
  */
-export function seenUidsOf(book) {
+export function seenEntriesOf(book) {
     return Object.values(book?.entries ?? {}).map(entry => String(entry.uid));
 }
 
@@ -359,7 +365,7 @@ export function seenUidsOf(book) {
  * which the pick reads from this book while the selection is in use; and about how many tokens their lines, each a
  * title and its keys, add to the table of contents of every pick.
  * @param {{entries?: object}|null} book
- * @param {{selectedUids: string[]}|null} selection
+ * @param {{selectedEntries: string[]}|null} selection
  * @param {{keysOf?: (uid: string) => string[], isReady?: (entry: object) => boolean}} [readers] - keysOf: an entry's keys,
  *   none when not written; isReady: whether it is ready (isEntryReady in lorebase-readiness.js), none by default
  * @returns {{decidedCount: number, entryCount: number, titleTokens: number}}
@@ -370,32 +376,4 @@ export function selectionFooter(book, selection, { keysOf = () => [], isReady = 
     const titleTokens = entries.reduce((total, entry, index) => total
         + estimatedTokens(`${index + 1}. ${contentsLine({ title: entryTitle(entry), keys: keysOf(String(entry.uid)) })}`), 0);
     return { decidedCount: decided.length, entryCount: entries.length, titleTokens };
-}
-
-/**
- * The section names an entry's parts fall under, each once, the intro left out.
- * @param {{content?: string}} entry
- * @returns {string[]}
- */
-export function entrySectionNames(entry) {
-    return [...new Set(splitEntry(entry.content).passages.map(passage => passage.section).filter(name => name !== INTRO_SECTION))];
-}
-
-/**
- * The section names a selection can pin (D10): those in the entries the pick reads while it is in use, each with how
- * many of them hold it, most held first, and any name already pinned.
- * @param {{entries?: object}|null} book
- * @param {{selectedUids: string[], pinnedSections?: string[]}|null} selection
- * @param {(entry: object) => string[]} [sectionNamesOf] - entrySectionNames, or a copy that remembers each entry's
- * @returns {Array<{name: string, entryCount: number, isPinned: boolean}>}
- */
-export function pinnableSections(book, selection, sectionNamesOf = entrySectionNames) {
-    const pinned = new Set(selection?.pinnedSections ?? []);
-    const counts = new Map();
-    for (const entry of decidedEntries(book, selection)) {
-        for (const name of sectionNamesOf(entry)) counts.set(name, (counts.get(name) ?? 0) + 1);
-    }
-    for (const name of pinned) if (!counts.has(name)) counts.set(name, 0);
-    return [...counts].map(([name, entryCount]) => ({ name, entryCount, isPinned: pinned.has(name) }))
-        .sort((first, second) => second.entryCount - first.entryCount || first.name.localeCompare(second.name));
 }

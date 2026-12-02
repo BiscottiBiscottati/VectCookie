@@ -15,7 +15,7 @@ import { setExtensionPrompt, extension_prompts } from '../../sillytavern/prompt-
 import { getCurrentChatId, substituteParams } from '../../sillytavern/chat.js';
 import { storyMessages } from '../../shared/chat-messages.js';
 import { getChatUUID, COLLECTION_PREFIXES, buildRegistryKey } from '../../shared/collection-ids.js';
-import { isCollectionEnabled } from '../collections/index.js';
+import { collectionNameOf, isCollectionEnabled } from '../collections/index.js';
 import { getSavedHashes, UNBOUNDED_RUN } from '../vector-backend/index.js';
 import { searchArchiveEvents } from './eventbase-retrieval.js';
 import { EVENTBASE_PROMPT_TAG } from '../../shared/constants.js';
@@ -25,11 +25,12 @@ import { readStoryLanguage } from './story-language.js';
 import { hashSourceMessage } from './eventbase-message-hash.js';
 import { chatWindowsOf, windowsInStretch } from './eventbase-window-grid-core.js';
 import { generationRateLimiter, generationRateLimitSettings } from './generation-rate-limiter.js';
-import { insertEvents, isWindowAlreadyExtracted, markWindowExtracted, markWindowUnfinished, getUnfinishedWindowFingerprints, forgetUnfinishedWindowsNotInChat, windowFingerprint, clearExtractionCaches, isLastWindowExtracted, getVectorizationTip, setVectorizationTip, ensureVectorizationTip, shouldUseTipFallback, createWindowReplacement, readEventBaseProgress, getAutoSyncMarker, capAutoSyncMarker, autoSyncFirstWindowStart } from './eventbase-store.js';
+import { insertEvents, isWindowAlreadyExtracted, markWindowExtracted, markWindowUnfinished, getUnfinishedWindowFingerprints, forgetUnfinishedWindowsNotInChat, windowFingerprint, clearExtractionCaches, isLastWindowExtracted, getVectorizationTip, setVectorizationTip, ensureVectorizationTip, shouldUseTipFallback, createWindowReplacement, readEventBaseProgress, getAutoSyncMarker, capAutoSyncMarker, autoSyncFirstWindowStart, loadEventWindows, hasReadWindows } from './eventbase-store.js';
 import { retrieveEventsForTurn } from './agentic-retrieval.js';
 import { collectionInUse, noCollectionInUseText, resolveEventBaseRunTarget, sharedCollectionsLockedHere, useChatCollection } from './eventbase-chat-collections.js';
 import { formatEventsForInjectionDetailed, formatStoryArcForInjection } from './eventbase-injection.js';
 import { progressTracker } from '../../shared/progress-tracker.js';
+import { waitUnlessAborted } from '../../shared/abortable-wait.js';
 import { isInvalidModelConfigError, notifyInvalidModel, notifyMemoryNotInjected } from '../../shared/model-config-notifier.js';
 import { log } from '../../sillytavern/log.js';
 import { announceRunEnded } from './eventbase-announcements.js';
@@ -44,23 +45,6 @@ const MAX_WINDOWS_TO_RESEND_WITHOUT_PROGRESS = 8;
 
 /** A notice that stays until the user closes it. */
 const STICKY_TOAST_OPTIONS = { timeOut: 0, extendedTimeOut: 0 };
-
-/**
- * Waits before a re-send pass, ending early when the user presses Stop.
- * @param {number} delayMs
- * @param {AbortSignal|null} abortSignal
- * @returns {Promise<void>}
- */
-function _waitBeforeResendPass(delayMs, abortSignal) {
-    return new Promise((resolve) => {
-        let timer = null;
-        abortSignal?.addEventListener('abort', () => {
-            clearTimeout(timer);
-            resolve();
-        }, { once: true });
-        timer = setTimeout(resolve, delayMs);
-    });
-}
 
 /**
  * Resolve the auto-sync extraction window size in MESSAGES from the per-user
@@ -159,6 +143,12 @@ export function notifyUnfinishedWindows(result, nextStep = 'Resume in Vectorize 
 }
 
 /**
+ * The code of the error a run stops with when its record was trimmed and its collection's events cannot be read. Its
+ * message names the collection for the user; its `problem` says what the listing met, for the console.
+ */
+export const EVENT_WINDOWS_UNREAD = 'event_windows_unread';
+
+/**
  * Run EventBase over a chat: cut its messages into windows, send each window not extracted yet to
  * the LLM, and store the events it finds.
  *
@@ -212,7 +202,7 @@ export async function runEventBaseIngestion({ messages, chatUUID, settings, abor
     // different character speaks, scattering events across siblings that nothing reading the collection in
     // use ever sees. The route takes only the chat's own collections, so another chat's collection locked in
     // for retrieval never captures this chat's events. Trusting the registry instead of recomputing the ID is
-    // the rule in Doc/collection_helper.md: the registry is the source of truth for which collection holds a
+    // the rule in Doc/technical/collection_helper.md: the registry is the source of truth for which collection holds a
     // chat's data.
     const collectionId = collectionIdOverride || resolveEventBaseRunTarget(settings, uuid)?.collectionId;
     if (!collectionId) {
@@ -231,13 +221,8 @@ export async function runEventBaseIngestion({ messages, chatUUID, settings, abor
         useChatCollection(registryKey, { chatId: _startChatId });
     }
 
-    const candidateKeys = [
-        registryKey,
-        collectionId,  // fallback for bare-ID entries written by older versions
-    ].filter(Boolean);
-    const disabledKey = candidateKeys.find(key => key && !isCollectionEnabled(key));
-    if (disabledKey) {
-        log.lifecycle(`[EventBase] Collection paused (key="${disabledKey}") — skipping ingestion`);
+    if (!isCollectionEnabled(registryKey)) {
+        log.lifecycle(`[EventBase] Collection paused (key="${registryKey}") — skipping ingestion`);
         return { eventsExtracted: 0, windowsProcessed: 0, windowsSkipped: 0 };
     }
 
@@ -268,10 +253,19 @@ export async function runEventBaseIngestion({ messages, chatUUID, settings, abor
     const storyLanguage = readStoryLanguage(messages, settings);
     log.lifecycle(`[EventBase] Story language: ${storyLanguage.isCjkStory ? 'CJK' : 'not CJK'}; the "${storyLanguage.promptMode}" extraction prompt (CJK tokenizer mode "${settings.cjk_tokenizer_mode || 'intl'}")`);
 
-    // If the window record says windows were extracted but Qdrant has no data
+    // The windows the collection's events show, which count as read with the record's (§3.3 of
+    // InternalProject/Vectfox/plans/executed/eventbase-window-record.md). A record trimmed to them cannot be read without them:
+    // the windows it left to the events would read as unread, and their events be stored twice. So the run stops.
+    const eventWindows = await loadEventWindows(registryKey, settings);
+    if (!eventWindows.isRead && readEventBaseProgress(registryKey).isTrimmed) {
+        // The user reads the collection by its name; the database's own words go to the console (`problem`).
+        throw Object.assign(new Error(`EventBase read nothing: it could not read the events of "${collectionNameOf(registryKey)}", which say which windows it has read. Try again once the database answers.`), { code: EVENT_WINDOWS_UNREAD, problem: eventWindows.problem });
+    }
+
+    // If the window record says windows were extracted, or left them to the events, but Qdrant has no data
     // (e.g. collection was deleted externally), reset the record so we start fresh.
-    const cacheEntries = readEventBaseProgress(registryKey).extractedWindows;
-    if (Array.isArray(cacheEntries) && cacheEntries.length > 0) {
+    const record = readEventBaseProgress(registryKey);
+    if ((record.extractedWindows?.length ?? 0) > 0 || record.isTrimmed) {
         try {
             const existingHashes = collectionId ? await getSavedHashes(collectionId, settings) : [];
             if (!existingHashes?.length) {
@@ -357,7 +351,7 @@ export async function runEventBaseIngestion({ messages, chatUUID, settings, abor
     // TEST 015 (this marker filter, window-size-change protection) in
     // tests/Eventbase-test.spec.js, with tests/eventbase-autosync-marker.test.js
     // for the windows built from the marker, cover the two-layer auto-sync
-    // safety story. Doc/collection_helper.md → "Auto-sync" explains the
+    // safety story. Doc/technical/auto-sync.md, "Where auto-sync starts", explains the
     // contract. Any change here — guard, operator (>= vs >), or filter shape
     // — must be reviewed against those tests and the doc. The boundary `>=`
     // is load-bearing: a window starts exactly AT the marker, so `>` would
@@ -424,8 +418,7 @@ export async function runEventBaseIngestion({ messages, chatUUID, settings, abor
     const useTipFallback = shouldUseTipFallback({
         skipTipFallback: skipTipFallback || isReadingAgain,
         hasCollection: !!collectionId,
-        hasWindowRecord: (readEventBaseProgress(registryKey).extractedWindows?.length ?? 0) > 0
-            || getUnfinishedWindowFingerprints(registryKey, windowSize).size > 0,
+        hasWindowRecord: hasReadWindows(registryKey) || getUnfinishedWindowFingerprints(registryKey, windowSize).size > 0,
     });
     if (!useTipFallback && skipTipFallback) {
         log.lifecycle('[EventBase] shouldUseTipFallback=false — caller explicitly opted out (skipTipFallback=true)');
@@ -958,7 +951,7 @@ export async function runEventBaseIngestion({ messages, chatUUID, settings, abor
             const backoffMs = WINDOW_RESEND_BACKOFF_MS[resendPassesDone];
             log.warn(`[EventBase] Sending ${windowsToResend.length} failed window(s) again in ${backoffMs / 1000}s, pass ${pass}/${WINDOW_RESEND_BACKOFF_MS.length}`);
             progressTracker.updateProgress(windows.length, `Sending ${windowsToResend.length} failed window(s) again, pass ${pass}/${WINDOW_RESEND_BACKOFF_MS.length}...`);
-            await _waitBeforeResendPass(backoffMs, abortSignal);
+            await waitUnlessAborted(backoffMs, abortSignal);
             if (abortSignal?.aborted) continue; // the top of the loop ends the run
 
             // These windows are in flight again: a tally counts them if they fail again.
@@ -1154,9 +1147,17 @@ export async function runEventBaseIngestion({ messages, chatUUID, settings, abor
  * @param {{isCurrent: () => boolean}} [params.boundedRun] - The reply step's bounded run (runBoundedRetrieval): once
  *   its bound has passed the reply has gone without this retrieval, so it searches no further and publishes nothing,
  *   no block and no toast of what it found. A preview has none.
- * @returns {Promise<void>}
+ * @param {boolean} [params.dryRun] - A preview: it injects nothing and answers what it would inject
+ * @param {string|null} [params.testMessage] - A preview's text, searched with and read for keywords in place of the
+ *   chat's
+ * @param {boolean} [params.isQuiet] - A preview for a caller that answers with what it found (searchEventBaseAsReply):
+ *   none of a reply's popups show, and a failed search is left to its answer; a setup that cannot run still says so
+ * @returns {Promise<void|{injectionText: string|null, eventCount: number, events: object[], failureMessage: string,
+ *   lockedCollectionsCount: number, archiveCollectionsCount: number, storyArc?: object|null}>} A preview's answer: the
+ *   block, null when there is none; the events it holds, in the order the search ranked them; why a search failed, ''
+ *   when none did; and how many collections it searched
  */
-export async function runEventBaseRetrieval({ chat, searchText, settings, chatUUID, dryRun = false, testMessage = null, inUse = null, boundedRun = UNBOUNDED_RUN }) {
+export async function runEventBaseRetrieval({ chat, searchText, settings, chatUUID, dryRun = false, testMessage = null, isQuiet = false, inUse = null, boundedRun = UNBOUNDED_RUN }) {
     const uuid = chatUUID || getChatUUID();
     const currentChatId = getCurrentChatId();
 
@@ -1173,18 +1174,29 @@ export async function runEventBaseRetrieval({ chat, searchText, settings, chatUU
     log.lifecycle(`[EventBase] Live retrieval: uuid=${uuid}, lockedLiveCollections=${lockedLiveCollections.length}, ids=${JSON.stringify(lockedLiveCollections.map(c => c.collectionId))}`);
 
     const archiveCollections = shared.archives.filter(collection => !collection.isPaused);
+    // A preview's answer, with what it found laid over nothing found.
+    const previewOf = found => ({
+        injectionText: null,
+        eventCount: 0,
+        events: [],
+        failureMessage: '',
+        lockedCollectionsCount: lockedLiveCollections.length,
+        archiveCollectionsCount: archiveCollections.length,
+        ...found,
+    });
 
     if (!queryEventbase && archiveCollections.length === 0) {
         log.lifecycle('[EventBase] No live collection and no archive collections — skipping Phase A');
-        if (dryRun) return { injectionText: null, eventCount: 0, lockedCollectionsCount: lockedLiveCollections.length, archiveCollectionsCount: archiveCollections.length };
+        if (dryRun) return previewOf({});
         setExtensionPrompt(EVENTBASE_PROMPT_TAG, '', settings.position, settings.depth, false);
         return;
     }
 
     log.verbose(`[EventBase] Phase A: live=${queryEventbase}, archiveCollections=${archiveCollections.length}, searchText length=${searchText?.length}`);
 
-    log.verbose(`[EventBase Popup] on-start gate: retrieval_popup_on_start=${settings.retrieval_popup_on_start}, dryRun=${dryRun} → fire=${!!settings.retrieval_popup_on_start}`);
-    if (settings.retrieval_popup_on_start) {
+    const isStartPopupShown = Boolean(settings.retrieval_popup_on_start) && !isQuiet;
+    log.verbose(`[EventBase Popup] on-start gate: retrieval_popup_on_start=${settings.retrieval_popup_on_start}, dryRun=${dryRun}, isQuiet=${isQuiet} → fire=${isStartPopupShown}`);
+    if (isStartPopupShown) {
         toastr.info('Retrieving context from EventBase...', 'VectFox Retrieval');
     }
 
@@ -1224,7 +1236,7 @@ export async function runEventBaseRetrieval({ chat, searchText, settings, chatUU
         // The story's length, in the message numbers the events' windows hold, for recency and "already in context".
         chatLength: storyMessages().length,
         settings,
-        // Canonical routing (Doc/collection_helper.md): the registry-key form
+        // Canonical routing (Doc/technical/collection_helper.md): the registry-key form
         // ("backend:id") searches each locked collection on the backend it was
         // created with, so a Standard and a Qdrant EventBase can be locked together.
         liveCollectionIds: lockedLiveCollections.map(c => c.registryKey),
@@ -1247,19 +1259,21 @@ export async function runEventBaseRetrieval({ chat, searchText, settings, chatUU
         return;
     }
     const hasFailedSearch = Boolean(debug?.setupFailureMessage) || debug?.failedSearchCount > 0;
-    if (!debug?.setupFailureMessage && debug?.failedSearchCount > 0) notifyMemoryNotInjected(debug.searchFailureMessage, Boolean(events?.length));
+    const failureMessage = hasFailedSearch ? (debug?.setupFailureMessage || debug?.searchFailureMessage || 'a memory search failed') : '';
+    if (!isQuiet && !debug?.setupFailureMessage && debug?.failedSearchCount > 0) notifyMemoryNotInjected(debug.searchFailureMessage, Boolean(events?.length));
 
     if (!events?.length) {
         log.lifecycle('[EventBase] No events to inject');
-        log.verbose(`[EventBase Popup] no-events branch gate: retrieval_popup_on_result=${settings.retrieval_popup_on_result} → fire=${!!settings.retrieval_popup_on_result}`);
-        if (settings.retrieval_popup_on_result) {
+        const isResultPopupShown = Boolean(settings.retrieval_popup_on_result) && !isQuiet;
+        log.verbose(`[EventBase Popup] no-events branch gate: retrieval_popup_on_result=${settings.retrieval_popup_on_result}, isQuiet=${isQuiet} → fire=${isResultPopupShown}`);
+        if (isResultPopupShown) {
             const rawCount = debug?.rawCount ?? 0;
             // After a failed search, whose toast above says no memory was injected, "no events matched" would read as a
             // search that worked.
             if (rawCount > 0) toastr.info(`EventBase: ${rawCount} event(s) already in context`, 'VectFox Retrieval');
             else if (!hasFailedSearch) toastr.info('EventBase: no events matched', 'VectFox Retrieval');
         }
-        if (dryRun) return { injectionText: null, eventCount: 0, lockedCollectionsCount: lockedLiveCollections.length, archiveCollectionsCount: archiveCollections.length };
+        if (dryRun) return previewOf({ failureMessage });
         setExtensionPrompt(EVENTBASE_PROMPT_TAG, '', settings.position, settings.depth, false);
         return;
     }
@@ -1271,7 +1285,7 @@ export async function runEventBaseRetrieval({ chat, searchText, settings, chatUU
     const injectedCount = injectionResult.includedCount;
     if (!injectionText) {
         log.verbose('[EventBase] Injection text empty after formatting');
-        if (dryRun) return { injectionText: null, eventCount: 0, lockedCollectionsCount: lockedLiveCollections.length, archiveCollectionsCount: archiveCollections.length };
+        if (dryRun) return previewOf({ failureMessage });
         setExtensionPrompt(EVENTBASE_PROMPT_TAG, '', settings.position, settings.depth, false);
         return;
     }
@@ -1296,7 +1310,7 @@ export async function runEventBaseRetrieval({ chat, searchText, settings, chatUU
 
     // Dry-run: return text without touching the extension prompt slot
     if (dryRun) {
-        return { injectionText, eventCount: injectedCount, lockedCollectionsCount: lockedLiveCollections.length, archiveCollectionsCount: archiveCollections.length, storyArc: debug?.storyArc ?? null };
+        return previewOf({ injectionText, eventCount: injectedCount, events, failureMessage, storyArc: debug?.storyArc ?? null });
     }
 
     // Clear any previous EventBase injection
@@ -1392,10 +1406,11 @@ export function isChatFullyVectorized(messages, settings, registryKey, windowSiz
  * Evaluate chat auto-sync state for the current chat. Used by the AutoSync page's
  * switch and status, and by the switch's enable flow.
  *
- * Reads the registry and the collection's pointer, in its record. The one
- * backend call is the vectorization-tip probe (ensureVectorizationTip), which runs
- * when the tip is not cached yet or is far behind the chat. Passive refreshes while VectFox is disabled
- * pass `shouldProbeBackend: false` (report the cached tip alone, never call the backend).
+ * Reads the registry and the collection's pointer, in its record. Its backend calls are 2: the listing of the
+ * collection's events, once a page load (loadEventWindows), and the vectorization-tip probe (ensureVectorizationTip),
+ * when the tip is not cached yet or is far behind the chat. Passive refreshes while VectFox is off pass
+ * `shouldProbeBackend: false`: neither runs, and the status reads the record, the windows this page load listed
+ * already, and the cached tip.
  * The collection is the chat's collection in use, through the one route every reader and writer asks (collectionInUse).
  *
  * Returns one of:
@@ -1422,9 +1437,14 @@ export function isChatFullyVectorized(messages, settings, registryKey, windowSiz
  *     markerValue?, vectorizationTip? }                                — collection exists, last window already extracted
  *                                                                       and none on the unfinished record
  *
+ * Each of the last three also carries the collection's name (collectionName) and whether auto-sync is on for it
+ * (isAutoSyncOn), as the AutoSync page shows them, and how many of the chat's messages EventBase has read
+ * (readMessageCount), as that page counts them: the tip, else the auto-sync marker while no tip is known, null with
+ * neither. /vf-status reads the same.
+ *
  * @param {object} settings - extension_settings.vectfox
  * @param {object} [options]
- * @param {boolean} [options.shouldProbeBackend=true] - false = never query the backend for the tip
+ * @param {boolean} [options.shouldProbeBackend=true] - false: call no backend, neither the events' listing nor the tip's probe
  * @returns {Promise<object>}
  */
 export async function getChatAutoSyncStatus(settings, { shouldProbeBackend = true } = {}) {
@@ -1461,6 +1481,9 @@ export async function getChatAutoSyncStatus(settings, { shouldProbeBackend = tru
     const commitBoundary = getCommitBoundary(messages, settings);
     const committedMessages = commitBoundary < messages.length ? messages.slice(0, commitBoundary) : messages;
     const autoSyncWindowSize = getAutoSyncWindowSize(settings);
+    // The windows the collection's events show count as read; unread, the status reads the record alone. While
+    // probing is off nothing is listed, so the windows an earlier listing of this page load kept count, and no others.
+    if (shouldProbeBackend) await loadEventWindows(match.registryKey, settings);
     const fullyVectorized = isChatFullyVectorized(committedMessages, settings, match.registryKey, autoSyncWindowSize, 0,
         autoSyncFirstWindowStart(match.registryKey, autoSyncWindowSize));
 
@@ -1483,10 +1506,13 @@ export async function getChatAutoSyncStatus(settings, { shouldProbeBackend = tru
         state,
         collectionId: match.collectionId,
         registryKey: match.registryKey,
+        collectionName: match.name,
+        isAutoSyncOn: match.isAutoSyncOn,
         chatMessageCount,
         commitBoundary,
         unfinishedWindowCount: getUnfinishedWindowFingerprints(match.registryKey, getAutoSyncWindowSize(settings)).size,
         markerValue: typeof markerValue === 'number' ? markerValue : undefined,
         vectorizationTip: typeof vectorizationTip === 'number' ? vectorizationTip : undefined,
+        readMessageCount: typeof vectorizationTip === 'number' ? vectorizationTip : (typeof markerValue === 'number' ? markerValue : null),
     };
 }

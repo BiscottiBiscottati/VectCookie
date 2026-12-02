@@ -21,7 +21,7 @@ import { select, selectOption } from '../../shared/gui-dna/gui-dna-core.js';
 import { newTimeId, numberedName } from '../../shared/new-group-member.js';
 import { oneInUseLockChanges } from '../../shared/one-in-use-locks.js';
 import {
-    collectionNameOf, getCollectionListing, getCollectionRegistry, isCollectionActiveForContextAnyKey, isCollectionAutoSyncEnabled,
+    collectionNameOf, getCollectionListing, getCollectionRegistry, isCollectionActiveHere, isCollectionAutoSyncEnabled,
     isCollectionEnabled, registerCollection, removeCollectionLock, setCollectionLock, setCollectionMeta,
 } from '../collections/index.js';
 import { announceCollectionInUseChanged } from './eventbase-announcements.js';
@@ -51,24 +51,24 @@ export const NOT_IN_USE_REASON = Object.freeze({
 const CHOOSE_ONE = 'Choose one in Collection in use here, on the AutoSync page.';
 
 /**
- * Whether a collection is locked to the chat: the Database Browser's Active here, under the registry key or the bare ID
- * an older version locked it by. The one lock check every reader and writer of a chat's collection makes.
+ * Whether a collection is locked to the chat: the Database Browser's Active here (isCollectionActiveHere), by the locks
+ * saved under its registry key. The one lock check every reader and writer of a chat's collection makes.
  * @param {string} registryKey
  * @param {string|null} chatId
  * @returns {boolean}
  */
 function isLockedHere(registryKey, chatId) {
-    return Boolean(chatId) && isCollectionActiveForContextAnyKey([registryKey, parseRegistryKey(registryKey).collectionId], { chatId });
+    return Boolean(chatId) && isCollectionActiveHere(registryKey, { chatId });
 }
 
-/** Whether a collection is paused in the Database Browser, under either key form: no reply reads it. */
+/** Whether a collection is paused in the Database Browser: no reply reads it. */
 function isPaused(registryKey) {
-    return [registryKey, parseRegistryKey(registryKey).collectionId].some(key => !isCollectionEnabled(key));
+    return !isCollectionEnabled(registryKey);
 }
 
 /**
  * Every EventBase collection of the chat in the registry (findEventBaseCollectionsForChat), on every backend, each with
- * its name, whether it is locked to the chat, paused, has auto-sync on, and belongs to this account.
+ * its name, whether it is locked to the chat, paused, has auto-sync on, and is this persona's (getCollectionListing's isOwn).
  * @param {object} settings - VectFox settings
  * @param {string} chatUUID
  * @param {string|null} chatId
@@ -87,7 +87,7 @@ function describeChatCollections(settings, chatUUID, chatId) {
     }));
 }
 
-/** The chat's own collections on the backend given: those this account made, and any locked to the chat. */
+/** The chat's own collections on the backend given: this persona's, and any locked to the chat. */
 function ownOnBackend(members, backend) {
     return members
         .filter(collection => collection.backend === backend && (collection.isOwn || collection.isLockedHere))
@@ -279,11 +279,9 @@ export function useChatCollection(registryKey, { chatId = getCurrentChatId() } =
     const members = findEventBaseCollectionsForChat(chatUUID).map(member => ({ id: member.registryKey, isLockedHere: isLockedHere(member.registryKey, chatId) }));
     if (!members.some(member => member.id === registryKey)) members.push({ id: registryKey, isLockedHere: isLockedHere(registryKey, chatId) });
     const { lockIds, unlockIds } = oneInUseLockChanges(members, registryKey);
-    for (const key of unlockIds) {
-        for (const lockKey of [key, parseRegistryKey(key).collectionId]) removeCollectionLock(lockKey, chatId);
-    }
+    for (const key of unlockIds) removeCollectionLock(key, chatId);
     for (const key of lockIds) setCollectionLock(key, chatId);
-    // A chat lock counts only on a collection scoped to chats (isCollectionActiveForContext).
+    // A chat lock counts only on a collection scoped to chats (isCollectionActiveHere).
     setCollectionMeta(registryKey, { scope: 'chat' });
     if (lockIds.length || unlockIds.length) {
         log.lifecycle(`[EventBase] ${registryKey} in use in chat ${chatId}; unlocked there: ${unlockIds.join(', ') || 'none'}`);

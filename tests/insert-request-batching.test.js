@@ -4,9 +4,9 @@
  *
  * Local GPU sources send one item per request whatever insert_batch_size says,
  * and skip the embedding API rate limiter. API sources batch up to
- * insert_batch_size items per request and stay rate-limited. Every case runs
- * with the settings a fresh install has, because insert_batch_size is always
- * set there.
+ * insert_batch_size items per request, each request one call of the rate limit,
+ * whose wait the run's stop ends. Every case runs with the settings a fresh
+ * install has, because insert_batch_size is always set there.
  *
  * Isolation: vector-api.js reaches ST modules that don't resolve under
  * vitest, so the whole import graph is stubbed. The rate limiter's execute is
@@ -36,7 +36,6 @@ const INSTALL_DEFAULTS = {
     insert_batch_size: 50,
     rate_limit_calls: 60,
     rate_limit_interval: 60,
-    vector_group_embedding_call: true,
     vector_hedge_after_ms: 15000,
 };
 
@@ -83,5 +82,20 @@ describe('insertVectorItems — API sources', () => {
 
         expect(requestSizes()).toEqual([3]);
         expect(rateLimiterExecute).toHaveBeenCalledTimes(1);
+    });
+
+    it('sends smaller requests at a lower insert_batch_size, each one call of the rate limit', async () => {
+        const many = Array.from({ length: 25 }, (_, index) => ({ text: `chunk ${index}`, hash: index }));
+        await insertVectorItems('collection', many, { ...INSTALL_DEFAULTS, insert_batch_size: 10, embedding_provider: 'openai' });
+
+        expect(requestSizes()).toEqual([10, 10, 5]);
+        expect(rateLimiterExecute).toHaveBeenCalledTimes(3);
+    });
+
+    it('hands the run\'s stop to the wait for the rate limit', async () => {
+        const stop = new AbortController();
+        await insertVectorItems('collection', items, { ...INSTALL_DEFAULTS, embedding_provider: 'openai' }, null, stop.signal);
+
+        expect(rateLimiterExecute.mock.calls.map(([, , label, abortSignal]) => [label, abortSignal])).toEqual([['embedding', stop.signal]]);
     });
 });

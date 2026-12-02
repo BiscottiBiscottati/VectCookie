@@ -14,15 +14,15 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const CHAT_UUID = 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa';
 const OTHER_CHAT_UUID = 'bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb';
-const EXPORTED_COLLECTION_ID = `vf_eventbase_qdrant_wanderer_kagami_${CHAT_UUID}`;
-const IMPORTED_COLLECTION_ID = `vf_eventbase_qdrant_rabbit_kagami_${CHAT_UUID}`;
+const EXPORTED_COLLECTION_ID = `vf_eventbase_qdrant_wanderer_tamsin_${CHAT_UUID}`;
+const IMPORTED_COLLECTION_ID = `vf_eventbase_qdrant_heron_tamsin_${CHAT_UUID}`;
 const IMPORTED_KEY = `qdrant:${IMPORTED_COLLECTION_ID}`;
-const OTHER_CHAT_KEY = `qdrant:vf_eventbase_qdrant_rabbit_kagami_${OTHER_CHAT_UUID}`;
-const SAME_CHAT_OTHER_BACKEND_KEY = `vectra:vf_eventbase_standard_rabbit_kagami_${CHAT_UUID}`;
+const OTHER_CHAT_KEY = `qdrant:vf_eventbase_qdrant_heron_tamsin_${OTHER_CHAT_UUID}`;
+const SAME_CHAT_OTHER_BACKEND_KEY = `vectra:vf_eventbase_standard_heron_tamsin_${CHAT_UUID}`;
 
 vi.mock('../../../../extensions.js', () => ({
     extension_settings: { vectfox: {} },
-    getContext: vi.fn(() => ({ name1: 'Rabbit', name2: 'Kagami', chat: [] })),
+    getContext: vi.fn(() => ({ name1: 'Heron', name2: 'Tamsin', chat: [] })),
 }));
 vi.mock('../../../../../script.js', () => ({
     characters: [],
@@ -65,7 +65,8 @@ vi.mock('../src/features/vector-backend/index.js', async () => ({
 import { extension_settings } from '../../../../extensions.js';
 import { log } from '../src/sillytavern/log.js';
 import { getBackend, insertVectorItems, purgeVectorIndex } from '../src/features/vector-backend/index.js';
-import { exportCollection, importCollection } from '../src/features/collections/collection-export.js';
+import { exportCollection, importCollection, setEventBaseWindowsForExport } from '../src/features/collections/collection-export.js';
+import { windowsReadForExport } from '../src/features/eventbase/eventbase-window-record-core.js';
 import { getCollectionMeta } from '../src/features/collections/collection-metadata.js';
 import { buildRegistryKey } from '../src/shared/collection-ids.js';
 import { tenantPointId } from '../src/shared/point-ids.js';
@@ -81,6 +82,9 @@ import {
     markWindowExtracted,
     setVectorizationTip,
 } from '../src/features/eventbase/eventbase-store.js';
+
+// As index.js does at startup.
+setEventBaseWindowsForExport(windowsReadForExport);
 
 const SETTINGS = { vector_backend: 'qdrant', embedding_provider: 'openrouter' };
 const OLD_WINDOW = [11, 22];
@@ -197,6 +201,24 @@ describe('an export carries the pointer, and its import carries on from it', () 
         expect(file.settings.eventbaseProgress).toEqual(POINTER);
     });
 
+    it('writes every window read, the record\'s and those the exported events show, and no trim mark', async () => {
+        extension_settings.vectfox = {
+            collections: { [IMPORTED_KEY]: { eventbaseProgress: { ...structuredClone(POINTER), isTrimmed: true } } },
+            vectfox_collection_registry: [IMPORTED_KEY],
+        };
+        fetch.mockImplementation(async () => ({
+            ok: true,
+            json: async () => ({ success: true, items: [
+                { hash: 1, text: 'an event', vector: [0.1, 0.2], metadata: { eventbase: true, source_message_hashes: [66, 55], source_window_end: 39 } },
+                { hash: 2, text: 'another event of that window', vector: [0.1, 0.2], metadata: { eventbase: true, source_message_hashes: [55, 66], source_window_end: 39 } },
+            ] }),
+        }));
+
+        const trimmedFile = await exportCollection(IMPORTED_COLLECTION_ID, SETTINGS, { backend: 'qdrant', source: 'openrouter', model: '' });
+
+        expect(trimmedFile.settings.eventbaseProgress).toEqual({ ...POINTER, extractedWindows: [WINDOW_READ, '55,66'] });
+    });
+
     it('imports it with the events, so the collection reads on from its tip, its windows and its failed windows', async () => {
         await importCollection(file, SETTINGS, { overwrite: true, forceReembed: true });
 
@@ -275,8 +297,8 @@ describe('importing a collection keeps its name', () => {
     });
 
     it('keeps a name the user typed', async () => {
-        const named = { ...exportFile(SAME_PERSONA_ID), collection: { id: SAME_PERSONA_ID, name: 'Kagami at the shrine' } };
-        expect(await displayNameAfterImport(named)).toBe('Kagami at the shrine');
+        const named = { ...exportFile(SAME_PERSONA_ID), collection: { id: SAME_PERSONA_ID, name: 'Tamsin at the shrine' } };
+        expect(await displayNameAfterImport(named)).toBe('Tamsin at the shrine');
     });
 });
 

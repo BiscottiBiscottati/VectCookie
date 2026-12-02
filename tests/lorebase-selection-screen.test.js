@@ -4,13 +4,15 @@
  * LoreBase's selection screen (src/features/lorebase/lorebase-selection-screen.js, plan §5.2 of InternalProject/Vectfox/
  * plans/executed/lorebook-semantic-overhaul-passage-index.md), driven as a user would while it is open: it opens on the chat's
  * book with the chat's books first; each row's toggle, a category's toggle and the bulk bar save the selection at
- * once; ticks follow the filters and shift-click; a row's eye button shows its entry and saves nothing; the locks and
- * the pins save; opening a book keeps its uids for the new marks, drops deleted ones from the selection and reads its
+ * once; ticks follow the filters and shift-click; a row's eye button shows its entry and saves nothing; the locks
+ * save; opening a book keeps its uids for the new marks, drops deleted ones from the selection and reads its
  * vectors from Qdrant again. Turning entries on only selects them, writing no keys and needing no model; once the screen
  * closes, it deletes the vectors of the entries turned off, and while LoreBase is on asks to write the keys and vectors
  * the selected entries lack under the progress panel, turning LoreBase off on no only when no entry is ready (§4.3 and
  * §4.4 of InternalProject/Vectfox/plans/executed/lorebook-multi-vector.md); while LoreBase is off it asks nothing. Each selected
- * row shows where its keys stand, and Regenerate keys writes the ticked entries' keys anew on the panel (D17).
+ * row shows where its keys stand, and Regenerate keys writes the ticked entries' keys anew on the panel (D17). While it
+ * is open it says which book it shows, whose selections the public API leaves alone then (§7 of
+ * InternalProject/Vectfox/plans/executed/public-api-writes.md).
  */
 /* global document, MouseEvent -- this file runs under the jsdom environment */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -91,10 +93,12 @@ vi.mock('../src/features/lorebase/lorebase-vectors.js', () => ({
     },
 }));
 
+const { log } = await import('../src/sillytavern/log.js');
 const { notifyInvalidModel } = await import('../src/shared/model-config-notifier.js');
-const { openLoreBaseSelection } = await import('../src/features/lorebase/lorebase-selection-screen.js');
+const { openLoreBaseSelection, selectionScreenBookName } = await import('../src/features/lorebase/lorebase-selection-screen.js');
 const { summaryText } = await import('../src/features/lorebase/lorebase-selection-markup.js');
 const { oneSelectionRecord } = await import('./lorebase-book-record.js');
+const { selectedUidsOf } = await import('../src/features/lorebase/lorebase-selections-core.js');
 
 const HARBOR = {
     entries: {
@@ -157,14 +161,14 @@ beforeEach(() => {
 });
 
 describe('opening the screen', () => {
-    it("opens on the chat's book, listed first, with every entry off, and keeps the uids it holds", async () => {
+    it("opens on the chat's book, listed first, with every entry off, and keeps the entries it holds", async () => {
         await openScreen();
         expect([...$id('vectfox_lorebase_book').options].map(option => option.value)).toEqual(['Harbor Atlas', 'Voyage Log', 'Zeta Notes']);
         expect($id('vectfox_lorebase_book').options[0].textContent).toBe('Harbor Atlas (this chat)');
         expect(rowUids()).toEqual(['0', '1', '2', '3', '4']);
         expect(document.querySelectorAll('[data-lorebase-action="toggle-entry"][aria-pressed="true"]')).toHaveLength(0);
         expect([...document.querySelectorAll('[data-lorebase-entry]')].some(element => element.textContent.includes('New'))).toBe(false);
-        expect(record().seenUids).toEqual(['0', '1', '2', '3', '4']);
+        expect(record().seenEntries).toEqual(['0-4']);
         expect($id('vectfox_lorebase_summary').textContent).toBe("LoreBase decides no entry in this selection: where it is in use, SillyTavern's keys decide them all.");
     });
 
@@ -177,12 +181,27 @@ describe('opening the screen', () => {
             .toEqual(['Harbor Atlas (this chat), 1 selected', 'Voyage Log, 1 selected', 'Zeta Notes']);
     });
 
+    it("says why a book cannot be shown, and logs it, rather than loading forever, and still shows another book chosen", async () => {
+        host.settings.vectfox.lorebase_books = { 'Harbor Atlas': { selectedUids: ['1'], seenUids: ['0', '1'] } };
+        void openLoreBaseSelection();
+        await vi.waitFor(() => expect($id('vectfox_lorebase_entries').textContent).toContain('This lorebook could not be opened'));
+        expect($id('vectfox_lorebase_entries').textContent).toContain('LoreBase cannot read its record of lorebook "Harbor Atlas": the record has no selections list');
+        expect(log.error).toHaveBeenCalledWith('LoreBase: the selection screen could not show lorebook "Harbor Atlas":', expect.any(Error));
+        expect(selectionScreenBookName()).toBe('Harbor Atlas');
+        // No action runs on a book shown in part.
+        actionButton('tick-all').click();
+        expect(document.querySelector('[data-lorebase-ticked-count]').textContent).toBe('0 ticked');
+
+        change($id('vectfox_lorebase_book'), 'Voyage Log');
+        await vi.waitFor(() => expect(rowUids()).toEqual(['7']));
+    });
+
     it('marks an entry added since the last opening as new, and drops deleted entries from the selection', async () => {
-        host.settings.vectfox.lorebase_books = { 'Harbor Atlas': oneSelectionRecord({ selectedUids: ['1', '9'], seenUids: ['0', '1', '2', '3'] }) };
+        host.settings.vectfox.lorebase_books = { 'Harbor Atlas': oneSelectionRecord({ selectedUids: ['1', '9'], seenEntries: ['0-3'] }) };
         await openScreen();
         const newRows = [...document.querySelectorAll('[data-lorebase-entry]')].filter(element => element.textContent.includes('New'));
         expect(newRows.map(element => element.dataset.lorebaseEntry)).toEqual(['4']);
-        expect(selection().selectedUids).toEqual(['1']);
+        expect(selectedUidsOf(selection())).toEqual(['1']);
     });
 });
 
@@ -193,7 +212,7 @@ describe('keys (D17)', () => {
     it('writes no keys for an entry turned on, and its row follows where its keys stand', async () => {
         await openScreen();
         entryToggle('1').click();
-        expect(selection().selectedUids).toEqual(['1']);
+        expect(selectedUidsOf(selection())).toEqual(['1']);
         expect([host.regenerateKeysOfEntries.mock.calls, host.writeMissing.mock.calls]).toEqual([[], []]);
         expect(rowText('1')).toContain('No keys yet');
         expect($id('vectfox_lorebase_summary').textContent).toMatch(/Closing this screen asks to write the missing ones\.$/);
@@ -214,7 +233,7 @@ describe('keys (D17)', () => {
         actionButton('toggle-category', '[data-lorebase-category="[Harbor]"]').click();
         tickBox('4').click();
         actionButton('turn-on').click();
-        expect(selection().selectedUids).toEqual(['0', '1', '4']);
+        expect(selectedUidsOf(selection())).toEqual(['0', '1', '4']);
         expect([host.regenerateKeysOfEntries.mock.calls, host.writeMissing.mock.calls]).toEqual([[], []]);
     });
 
@@ -368,11 +387,11 @@ describe('keys (D17)', () => {
         await openScreen();
         entryToggle('1').click();
         actionButton('toggle-category', '[data-lorebase-category="[Harbor]"]').click();
-        expect(selection().selectedUids).toEqual(['1', '0']);
+        expect(selectedUidsOf(selection())).toEqual(['0', '1']);
         host.settings.vectfox.lorebase_enabled = false;
         tickBox('4').click();
         actionButton('turn-on').click();
-        expect([...selection().selectedUids].sort()).toEqual(['0', '1', '4']);
+        expect(selectedUidsOf(selection())).toEqual(['0', '1', '4']);
         expect(host.noticePopup).not.toHaveBeenCalled();
     });
 
@@ -527,7 +546,7 @@ describe('choosing entries', () => {
     it("saves a row's toggle at once and counts what the pick reads, and never turns on an entry SillyTavern keeps", async () => {
         await openScreen();
         entryToggle('1').click();
-        expect(selection().selectedUids).toEqual(['1']);
+        expect(selectedUidsOf(selection())).toEqual(['1']);
         expect(entryToggle('1').getAttribute('aria-pressed')).toBe('true');
         expect(document.querySelector('[data-lorebase-selected-count]').textContent).toBe('1 selected');
         expect($id('vectfox_lorebase_summary').textContent).toMatch(
@@ -542,10 +561,10 @@ describe('choosing entries', () => {
     it('turns a whole category on but its engine entry, reads it in words, and turns it off again', async () => {
         await openScreen();
         actionButton('toggle-category', '[data-lorebase-category="[Harbor]"]').click();
-        expect(selection().selectedUids.sort()).toEqual(['0', '1']);
+        expect(selectedUidsOf(selection())).toEqual(['0', '1']);
         expect($id('vectfox_lorebase_categories').textContent).toContain('All on');
         actionButton('toggle-category', '[data-lorebase-category="[Harbor]"]').click();
-        expect(selection().selectedUids).toEqual([]);
+        expect(selectedUidsOf(selection())).toEqual([]);
         expect($id('vectfox_lorebase_categories').textContent).not.toContain('All on');
     });
 
@@ -559,10 +578,10 @@ describe('choosing entries', () => {
         shiftClick(tickBox('2'));
         expect(['0', '1', '2', '3', '4'].filter(uid => tickBox(uid).checked)).toEqual(['0', '1', '2']);
         actionButton('turn-on').click();
-        expect(selection().selectedUids.sort()).toEqual(['0', '1', '2']);
+        expect(selectedUidsOf(selection())).toEqual(['0', '1', '2']);
         tickBox('0').click();
         actionButton('turn-off').click();
-        expect(selection().selectedUids).toEqual(['0']);
+        expect(selectedUidsOf(selection())).toEqual(['0']);
     });
 
     it('filters the rows by text and category, and tick all matching ticks only the rows the filters let through', async () => {
@@ -630,7 +649,7 @@ describe('showing an entry', () => {
         });
     });
 
-    it('says what the pick sees of an entry with no title, keys or review, true on both choices', async () => {
+    it('says what the pick sees of an entry with no title or keys, and what a long or templated one means, true on both choices', async () => {
         host.books['Harbor Atlas'].entries[5] = { uid: 5, comment: '', key: [], content: `<% if (tide) { %>${'The harbor tide rises at dusk. '.repeat(400)}<% } %>`, disable: true };
         await openScreen();
         expect($id('vectfox_lorebase_entries_notice').textContent.trim())
@@ -640,16 +659,16 @@ describe('showing an entry', () => {
         const lines = host.noticePopup.mock.calls[0][0];
         expect(lines).toEqual(expect.arrayContaining([
             { icon: 'fa-power-off', text: 'Disabled in SillyTavern: it is never sent, and LoreBase never picks it.' },
-            { icon: 'fa-code', text: 'Template code: when it is picked, LoreBase sends it whole, never trimmed.' },
+            { icon: 'fa-code', text: 'Template code: it holds template code, such as <% %> blocks.' },
             { icon: 'fa-key', text: 'No keys: LoreBase needs none, as it reads the title and the keys its own model writes.' },
-            { icon: 'fa-ruler-horizontal', text: 'Long: on High Accuracy, the review saves the most tokens on an entry this size. Fast and Cheap [Jev] sends it whole, within the lore budget.' },
+            { icon: 'fa-ruler-horizontal', text: 'Long: a pick goes in whole, so an entry this size takes a big share of the lore budget.' },
             { icon: 'fa-heading', text: 'No title: the pick sees it only as "entry" and its UID, with its keys. Give it a title in World Info.' },
         ]));
         expect(JSON.stringify(lines)).not.toContain('Luna');
     });
 });
 
-describe('locks, pins and books', () => {
+describe('locks and books', () => {
     it('locks the selection shown to the open chat and to its character by its avatar file, and says when either cannot be set', async () => {
         await openScreen();
         change($id('vectfox_lorebase_lock_chat'), true);
@@ -684,12 +703,17 @@ describe('locks, pins and books', () => {
         expect(selection().lockedToCharacterAvatars).toEqual([]);
     });
 
-    it("pins a section of the entries the pick reads", async () => {
-        await openScreen();
-        entryToggle('0').click();
-        const secrets = document.querySelector('[data-lorebase-pin="Secrets"]');
-        change(secrets, true);
-        expect(selection().pinnedSections).toEqual(['Secrets']);
+    it('says which book it shows while it is open, following the book chosen, and none once it closes', async () => {
+        const opened = openLoreBaseSelection();
+        await vi.waitFor(() => expect(rowUids().length).toBeGreaterThan(0));
+        expect(selectionScreenBookName()).toBe('Harbor Atlas');
+        change($id('vectfox_lorebase_book'), 'Voyage Log');
+        await vi.waitFor(() => expect(rowUids()).toEqual(['7']));
+        expect(selectionScreenBookName()).toBe('Voyage Log');
+
+        host.closeScreen();
+        await opened;
+        expect(selectionScreenBookName()).toBeNull();
     });
 
     it('shows another book when one is chosen, its ticks starting empty', async () => {
@@ -698,7 +722,7 @@ describe('locks, pins and books', () => {
         change($id('vectfox_lorebase_book'), 'Voyage Log');
         await vi.waitFor(() => expect(rowUids()).toEqual(['7']));
         expect(document.querySelector('[data-lorebase-ticked-count]').textContent).toBe('0 ticked');
-        expect(record('Voyage Log').seenUids).toEqual(['7']);
+        expect(record('Voyage Log').seenEntries).toEqual(['7']);
     });
 });
 
@@ -707,7 +731,7 @@ describe("a book's selections (§3.7 of vectfox-multi-collection-per-chat.md)", 
     const turnedOn = () => [...document.querySelectorAll('[data-lorebase-action="toggle-entry"][aria-pressed="true"]')].map(button => button.dataset.lorebaseUid);
     const withTwoSelections = () => {
         const harbor = oneSelectionRecord({ selectedUids: ['0'], lockedToChatIds: ['chat-harbor'] });
-        harbor.selections.push({ id: 'second', name: 'Night watch', selectedUids: ['1', '4'], pinnedSections: [], lockedToChatIds: [], lockedToCharacterAvatars: [] });
+        harbor.selections.push({ id: 'second', name: 'Night watch', selectedEntries: ['1', '4'], lockedToChatIds: [], lockedToCharacterAvatars: [] });
         host.settings.vectfox.lorebase_books = { 'Harbor Atlas': harbor };
     };
     const renameTo = name => async (lines, form) => {
@@ -727,7 +751,7 @@ describe("a book's selections (§3.7 of vectfox-multi-collection-per-chat.md)", 
         expect($id('vectfox_lorebase_lock_chat').checked).toBe(false);
         // An entry turned on changes the selection shown alone.
         entryToggle('2').click();
-        expect(record().selections.map(each => each.selectedUids)).toEqual([['0'], ['1', '2', '4']]);
+        expect(record().selections.map(selectedUidsOf)).toEqual([['0'], ['1', '2', '4']]);
         expect(record().selections[0].lockedToChatIds).toEqual(['chat-harbor']);
     });
 
@@ -738,16 +762,16 @@ describe("a book's selections (§3.7 of vectfox-multi-collection-per-chat.md)", 
 
         document.body.innerHTML = '';
         await openScreen({ bookName: 'Voyage Log' });
-        expect(record('Voyage Log').selections).toEqual([expect.objectContaining({ name: 'Voyage Log', selectedUids: [] })]);
+        expect(record('Voyage Log').selections).toEqual([expect.objectContaining({ name: 'Voyage Log', selectedEntries: [] })]);
         expect([...selectionList().options].map(option => option.textContent)).toEqual(['Voyage Log']);
         expect(actionButton('delete-selection').disabled).toBe(true);
     });
 
     it('drops deleted entries from every selection of the book as it opens', async () => {
         withTwoSelections();
-        record().selections[1].selectedUids.push('9');
+        record().selections[1].selectedEntries.push('9');
         await openScreen();
-        expect(record().selections.map(each => each.selectedUids)).toEqual([['0'], ['1', '4']]);
+        expect(record().selections.map(selectedUidsOf)).toEqual([['0'], ['1', '4']]);
     });
 
     it('makes a new selection from the one shown with New selection, puts it in use here and shows it', async () => {
@@ -756,7 +780,7 @@ describe("a book's selections (§3.7 of vectfox-multi-collection-per-chat.md)", 
         change(selectionList(), 'second');
         actionButton('new-selection').click();
         const made = record().selections[2];
-        expect(made).toMatchObject({ name: 'Harbor Atlas 2', selectedUids: ['1', '4'], lockedToChatIds: ['chat-harbor'] });
+        expect(made).toMatchObject({ name: 'Harbor Atlas 2', selectedEntries: ['1', '4'], lockedToChatIds: ['chat-harbor'] });
         expect(record().selections[0].lockedToChatIds).toEqual([]);
         expect(selectionList().value).toBe(made.id);
         expect(selectionList().selectedOptions[0].textContent).toBe('Harbor Atlas 2 (in use here)');

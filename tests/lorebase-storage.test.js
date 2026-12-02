@@ -1,7 +1,8 @@
 /**
  * LoreBase's storage module (src/features/lorebase/lorebase-storage.js, §3.1 of InternalProject/Vectfox/plans/
  * executed/vectfox-multi-collection-per-chat.md): what the selected entries of every book with a selection lack, and how many of
- * each book's selected entries have keys and vectors; the progress panel's run of keys, vectors or both (§4.3 of
+ * each book's selected entries have keys and vectors; where each entry of one book stands, selected or not, for the
+ * public API's readBook; the progress panel's run of keys, vectors or both (§4.3 of
  * InternalProject/Vectfox/plans/executed/lorebook-multi-vector.md), each entry counted once, whose Stop drops what is not yet
  * sent, telling its run listeners as it starts and ends, and Regenerate keys there; one run at a time. A run that
  * writes missing keys reads where to lock as it starts and then locks the books it wrote keys for there (§6.1); a run
@@ -14,7 +15,9 @@
  * vectors deleted in every collection, its keys, then its record, every other book left as it was; refused while
  * LoreBase writes and off Qdrant, and its record kept when a delete fails. The entry editor's save (saveEntryWithVectors): the entry saved through
  * SillyTavern, then its vectors alone written when LoreBase decides it, LoreBase on or off; an entry it does not decide
- * saved alone; no vectors off Qdrant; nothing saved while LoreBase writes. Similharity's LoreBase routes are a fetch
+ * saved alone; no vectors off Qdrant; nothing saved while LoreBase writes. A name Entity-Lore links added to an entry's
+ * keys or taken off them (setNamesInLoreBaseKeys), an entry with no keys left as it is, never while LoreBase writes.
+ * Similharity's LoreBase routes are a fetch
  * stand-in holding the keys and titles in memory, as
  * lorebase-keys.test.js has them; the vectors are a stand-in for lorebase-vectors.js, which lorebase-vectors.test.js
  * holds, its points made by the real lorebase-vectors-core.js.
@@ -73,9 +76,9 @@ vi.mock('../src/features/lorebase/lorebase-vectors.js', async () => {
     return {
         currentEmbeddingModelKey: settings => core.embeddingModelKey(settings.embedding_provider || 'transformers', settings.embedding_model ?? 'baai/bge-m3'),
         entriesWithPoints: (bookName, entries) => entries.map(entry => ({
-            entry, uid: String(entry.uid), points: core.entryPoints(entry, core.loreBaseBookCollectionId(bookName, 'rabbit')),
+            entry, uid: String(entry.uid), points: core.entryPoints(entry, core.loreBaseBookCollectionId(bookName, 'heron')),
         })),
-        loreBaseVectorsCollection: settings => (settings.qdrant_multitenancy ? 'vectfox_main' : 'vf_lorebase_rabbit'),
+        loreBaseVectorsCollection: settings => (settings.qdrant_multitenancy ? 'vectfox_main' : 'vf_lorebase_heron'),
         readTenantPoints: vi.fn(async () => host.tenantPoints),
         importBookPoints: vi.fn(async (bookName, writes) => {
             for (const { point } of writes) host.vectorized.add(`${bookName}/${point.uid}`);
@@ -270,7 +273,7 @@ describe("each book's keys and vectors, counted", () => {
         const { extension_settings } = await import('../src/sillytavern/settings.js');
         await selectBooks();
         extension_settings.vectfox.lorebase_books[BOOK].selections.push({
-            id: 'night', name: 'Night watch', selectedUids: ['0', '3'], pinnedSections: [], lockedToChatIds: [], lockedToCharacterAvatars: [],
+            id: 'night', name: 'Night watch', selectedEntries: ['0', '3'], lockedToChatIds: [], lockedToCharacterAvatars: [],
         });
         const harborOf = async selectionId => (await storage.storedCountsOfBooks([{ bookName: BOOK, selectionId }], QDRANT)).get(BOOK);
         expect(await harborOf('night'))
@@ -296,6 +299,41 @@ describe("each book's keys and vectors, counted", () => {
         expect(await storage.storedCountsOfBooks(shownBooks(BOOK), { ...QDRANT, enabled: false })).toEqual(new Map());
         expect(globalThis.fetch).not.toHaveBeenCalled();
         expect(loadWorldInfo).not.toHaveBeenCalled();
+    });
+});
+
+describe("where each entry of one book stands, for the public API's readBook", () => {
+    it('gives every entry, selected or not, with whether LoreBase decides it, its stored keys and where its keys and vectors stand, read now', async () => {
+        await selectBooks();
+        host.worldNames.push(BOOK);
+        const vectorsModule = await import('../src/features/lorebase/lorebase-vectors.js');
+
+        const states = await storage.readBookEntryStates(BOOK, QDRANT);
+
+        const unwritten = { isDecided: false, keys: [], keyState: { status: 'missing' }, vectorState: { status: 'missing' }, isReady: false };
+        expect(states.map(({ entry, ...state }) => ({ uid: entry.uid, ...state }))).toEqual([
+            { uid: 0, isDecided: true, keys: ['old keys'], keyState: { status: 'ready', keys: ['old keys'] }, vectorState: { status: 'ready' }, isReady: true },
+            { ...unwritten, uid: 1, isDecided: true, vectorState: { status: 'ready' } },
+            { ...unwritten, uid: 2 },
+            { ...unwritten, uid: 3 },
+        ]);
+        expect(vectorsModule.readBookVectors).toHaveBeenCalledWith([BOOK], QDRANT);
+        expect(vectorsModule.bookVectors).not.toHaveBeenCalled();
+        expect(routeCalls.map(call => call.request)).toEqual([{ books: [BOOK] }]);
+    });
+
+    it('gives none for a book SillyTavern lacks, reading nothing', async () => {
+        const loadWorldInfo = await selectBooks();
+        expect(await storage.readBookEntryStates('Lost Atlas', QDRANT)).toBeNull();
+        expect(loadWorldInfo).not.toHaveBeenCalled();
+        expect(globalThis.fetch).not.toHaveBeenCalled();
+    });
+
+    it("throws when Similharity cannot read the book's keys", async () => {
+        await selectBooks();
+        host.worldNames.push(BOOK);
+        globalThis.fetch = vi.fn(async () => ({ ok: false, status: 500, statusText: 'Server Error', text: async () => '{"error":"Qdrant is down"}' }));
+        await expect(storage.readBookEntryStates(BOOK, QDRANT)).rejects.toThrow("Similharity could not read LoreBase's keys (HTTP 500)");
     });
 });
 
@@ -509,9 +547,9 @@ describe('writing on the progress panel', () => {
 describe('deleting', () => {
     // What Similharity lists: Harbor Atlas's tenants in both collections, and one of a book with no record.
     const LISTED_TENANTS = [
-        { book: BOOK, collection: 'vf_lorebase_rabbit', tenant: 'harbor-own', pointCount: 4 },
+        { book: BOOK, collection: 'vf_lorebase_heron', tenant: 'harbor-own', pointCount: 4 },
         { book: BOOK, collection: 'vectfox_main', tenant: 'harbor-shared', pointCount: 2 },
-        { book: 'Imported Atlas', collection: 'vf_lorebase_rabbit', tenant: 'imported-own', pointCount: 3 },
+        { book: 'Imported Atlas', collection: 'vf_lorebase_heron', tenant: 'imported-own', pointCount: 3 },
     ];
 
     it('Delete all deletes every tenant Similharity lists, a book with no record and the other collection included, then every key, and forgets them', async () => {
@@ -549,7 +587,7 @@ describe('deleting', () => {
     it('stops before the keys when a tenant will not go, and is refused off Qdrant, as Remove is', async () => {
         const { deleteTenantPoints } = await import('../src/features/lorebase/lorebase-vectors.js');
         host.listing = { keys: [], vectors: LISTED_TENANTS };
-        deleteTenantPoints.mockRejectedValueOnce(new Error('Similharity could not delete the vectors of harbor-own in vf_lorebase_rabbit. The console says why.'));
+        deleteTenantPoints.mockRejectedValueOnce(new Error('Similharity could not delete the vectors of harbor-own in vf_lorebase_heron. The console says why.'));
         await expect(storage.deleteStored(kinds.BOTH_KINDS, QDRANT)).rejects.toThrow('could not delete the vectors of harbor-own');
         expect(routeCalls.some(call => call.url.endsWith('/keys/delete'))).toBe(false);
 
@@ -585,8 +623,8 @@ describe('deleting', () => {
 describe("the Database Browser's rows", () => {
     const keysRowOf = (fields = {}) => ({ key: `keys|${BOOK}`, kind: kinds.KEYS, book: BOOK, hasRecord: true, isInSillyTavern: true, entryCount: 1, ...fields });
     const vectorsRowOf = (fields = {}) => ({
-        key: 'vectors|vf_lorebase_rabbit|harbor', kind: kinds.VECTORS, book: BOOK, hasRecord: true, isInSillyTavern: true,
-        collection: 'vf_lorebase_rabbit', tenant: 'vf_lorebase_qdrant_rabbit_harbor_atlas_19qag9zxydm', isHere: true, pointCount: 2,
+        key: 'vectors|vf_lorebase_heron|harbor', kind: kinds.VECTORS, book: BOOK, hasRecord: true, isInSillyTavern: true,
+        collection: 'vf_lorebase_heron', tenant: 'vf_lorebase_qdrant_heron_harbor_atlas_19qag9zxydm', isHere: true, pointCount: 2,
         embeddingSource: 'openrouter', embeddingModel: 'baai/bge-m3', ...fields,
     });
     const OPENROUTER = { ...QDRANT, embedding_provider: 'openrouter' };
@@ -600,7 +638,7 @@ describe("the Database Browser's rows", () => {
         host.worldNames.push(BOOK, 'Desert Atlas');
         host.listing = {
             keys: [{ book: BOOK, entryCount: 1 }],
-            vectors: [{ collection: 'vf_lorebase_rabbit', tenant: 'vf_lorebase_qdrant_rabbit_harbor', book: BOOK, pointCount: 4, embeddingSource: 'openrouter', embeddingModel: 'baai/bge-m3' }],
+            vectors: [{ collection: 'vf_lorebase_heron', tenant: 'vf_lorebase_qdrant_heron_harbor', book: BOOK, pointCount: 4, embeddingSource: 'openrouter', embeddingModel: 'baai/bge-m3' }],
         };
         const rows = await storage.loreBaseStorageRows(QDRANT);
         // Lost Atlas and Unused Atlas have records, but neither a book in SillyTavern nor anything stored. Harbor Atlas
@@ -624,7 +662,7 @@ describe("the Database Browser's rows", () => {
             keys: [{ book: 'Imported Atlas', entryCount: 3 }],
             vectors: [
                 { collection: 'vectfox_main', tenant: 'elsewhere', book: 'Shared Atlas', pointCount: 2 },
-                { collection: 'vf_lorebase_rabbit', tenant: 'here', book: 'Vector Atlas', pointCount: 2 },
+                { collection: 'vf_lorebase_heron', tenant: 'here', book: 'Vector Atlas', pointCount: 2 },
             ],
         };
         const names = [BOOK, 'Imported Atlas', 'Shared Atlas', 'Vector Atlas', 'Plain Atlas'];
@@ -774,45 +812,45 @@ describe("the Database Browser's rows", () => {
 });
 
 describe('removing a book from LoreBase', () => {
-    const HARBOR_TENANT = 'vf_lorebase_qdrant_rabbit_harbor_atlas_19qag9zxydm';
+    const HARBOR_TENANT = 'vf_lorebase_qdrant_heron_harbor_atlas_19qag9zxydm';
     const OFF_QDRANT = "LoreBase keeps each entry's keys and vectors in Qdrant. Choose Qdrant as the vector backend on the Core page.";
     const tenantOf = (book, tenant, collection, pointCount) => ({ collection, tenant, book, pointCount, embeddingSource: 'openrouter', embeddingModel: 'baai/bge-m3' });
 
-    // Harbor Atlas: 3 selected entries, a pinned section, a lock on a chat and one on a character, the keys of 2 entries,
+    // Harbor Atlas: 3 selected entries, a lock on a chat and one on a character, the keys of 2 entries,
     // and vectors in the collection LoreBase reads now and in vectfox_main. Desert Atlas: a selection, nothing stored.
     // Wren Journal: keys and vectors, and no record.
     async function recordBooks() {
         const { extension_settings } = await import('../src/sillytavern/settings.js');
         extension_settings.vectfox.lorebase_books = {
             [BOOK]: oneSelectionRecord({
-                selectedUids: ['0', '1', '2'], pinnedSections: ['Rules'], lockedToChatIds: ['Harbor Night'],
-                lockedToCharacterAvatars: ['keeper-orrin.png'], seenUids: ['0', '1', '2', '3'],
+                selectedUids: ['0', '1', '2'], lockedToChatIds: ['Harbor Night'],
+                lockedToCharacterAvatars: ['keeper-orrin.png'], seenEntries: ['0-3'],
             }),
-            'Desert Atlas': oneSelectionRecord({ selectedUids: ['5'], pinnedSections: [], lockedToChatIds: [], lockedToCharacterAvatars: ['keeper-orrin.png'] }),
+            'Desert Atlas': oneSelectionRecord({ selectedUids: ['5'], lockedToChatIds: [], lockedToCharacterAvatars: ['keeper-orrin.png'] }),
         };
         host.listing = {
             keys: [{ book: BOOK, entryCount: 2 }, { book: 'Wren Journal', entryCount: 1 }],
             vectors: [
-                tenantOf(BOOK, HARBOR_TENANT, 'vf_lorebase_rabbit', 5),
+                tenantOf(BOOK, HARBOR_TENANT, 'vf_lorebase_heron', 5),
                 tenantOf(BOOK, HARBOR_TENANT, 'vectfox_main', 2),
-                tenantOf('Wren Journal', 'vf_lorebase_qdrant_rabbit_wren_journal_3k', 'vf_lorebase_rabbit', 4),
+                tenantOf('Wren Journal', 'vf_lorebase_qdrant_heron_wren_journal_3k', 'vf_lorebase_heron', 4),
             ],
         };
         stored = { [BOOK]: { 0: ['beacon'], 1: ['tide'] }, 'Wren Journal': { 9: ['quill'] } };
         return extension_settings.vectfox.lorebase_books;
     }
 
-    it("reads what the confirm names: the book's selection, pins and locks, its keys, and its vectors in each collection", async () => {
+    it("reads what the confirm names: the book's selection and locks, its keys, and its vectors in each collection", async () => {
         await recordBooks();
         expect(await storage.loreBookHoldings(BOOK, QDRANT)).toEqual({
-            bookName: BOOK, selectionCount: 1, selectedCount: 3, pinnedCount: 1, chatLockCount: 1, characterLockCount: 1, keyCount: 2,
+            bookName: BOOK, selectionCount: 1, selectedCount: 3, chatLockCount: 1, characterLockCount: 1, keyCount: 2,
             tenants: [
-                { collection: 'vf_lorebase_rabbit', tenant: HARBOR_TENANT, pointCount: 5 },
+                { collection: 'vf_lorebase_heron', tenant: HARBOR_TENANT, pointCount: 5 },
                 { collection: 'vectfox_main', tenant: HARBOR_TENANT, pointCount: 2 },
             ],
         });
         expect(await storage.loreBookHoldings('Lost Atlas', QDRANT)).toEqual({
-            bookName: 'Lost Atlas', selectionCount: 0, selectedCount: 0, pinnedCount: 0, chatLockCount: 0, characterLockCount: 0, keyCount: 0, tenants: [],
+            bookName: 'Lost Atlas', selectionCount: 0, selectedCount: 0, chatLockCount: 0, characterLockCount: 0, keyCount: 0, tenants: [],
         });
     });
 
@@ -824,7 +862,7 @@ describe('removing a book from LoreBase', () => {
         saveSettingsDebounced.mockClear();
 
         expect(await storage.removeLoreBook(BOOK, QDRANT)).toEqual({ bookName: BOOK, keysDeleted: 2, partsDeleted: 7 });
-        expect(deleteTenantPoints.mock.calls).toEqual([[HARBOR_TENANT, 'vf_lorebase_rabbit', QDRANT], [HARBOR_TENANT, 'vectfox_main', QDRANT]]);
+        expect(deleteTenantPoints.mock.calls).toEqual([[HARBOR_TENANT, 'vf_lorebase_heron', QDRANT], [HARBOR_TENANT, 'vectfox_main', QDRANT]]);
         expect(routeCalls.at(-1)).toEqual({ url: '/api/plugins/similharity/lorebase/keys/delete', request: { books: [BOOK] } });
         expect(deleteTenantPoints.mock.invocationCallOrder.at(-1)).toBeLessThan(vi.mocked(globalThis.fetch).mock.invocationCallOrder.at(-1));
         expect(stored).toEqual({ 'Wren Journal': { 9: ['quill'] } });
@@ -872,7 +910,7 @@ describe('removing a book from LoreBase', () => {
     it('keeps its keys and its record when its vectors cannot be deleted, and its record when its keys cannot', async () => {
         const { deleteTenantPoints } = await import('../src/features/lorebase/lorebase-vectors.js');
         const records = await recordBooks();
-        deleteTenantPoints.mockRejectedValueOnce(new Error(`Similharity could not delete the vectors of ${HARBOR_TENANT} in vf_lorebase_rabbit. The console says why.`));
+        deleteTenantPoints.mockRejectedValueOnce(new Error(`Similharity could not delete the vectors of ${HARBOR_TENANT} in vf_lorebase_heron. The console says why.`));
         await expect(storage.removeLoreBook(BOOK, QDRANT)).rejects.toThrow('Similharity could not delete the vectors');
         expect(stored[BOOK]).toEqual({ 0: ['beacon'], 1: ['tide'] });
         expect(records[BOOK]).toBeDefined();
@@ -945,6 +983,44 @@ describe("the entry editor's save", () => {
         await expect(storage.saveEntryWithVectors(BOOK, '1', EDITED, QDRANT)).rejects.toThrow(STILL_WRITING);
         expect(saveLorebookEntry).not.toHaveBeenCalled();
         expect(writeBookVectors).not.toHaveBeenCalled();
+        answer(answerWith(['tidewardens']));
+        await writing;
+    });
+});
+
+describe("a name in an entry's keys, as Entity-Lore links it (setNamesInLoreBaseKeys)", () => {
+    it("adds a name to an entry's keys or takes it off, each book's keys read once first, its title beside them, and leaves an entry with none, or none at the uid", async () => {
+        await selectBooks();
+        stored[BOOK][1] = ['wardens'];
+        stored[BOOK][9] = ['gone'];
+        stored['Desert Atlas'] = { 5: ['dunes', 'Sandmother'] };
+        routeCalls.length = 0;
+        const outcomes = await storage.setNamesInLoreBaseKeys([
+            { bookName: BOOK, uid: 0, name: 'Ysolde', isHeld: true },
+            { bookName: BOOK, uid: '1', name: 'WARDENS', isHeld: true },
+            { bookName: BOOK, uid: 3, name: 'Ysolde', isHeld: true },
+            { bookName: BOOK, uid: 9, name: 'Ysolde', isHeld: true },
+            { bookName: 'Desert Atlas', uid: 5, name: 'sandmother', isHeld: false },
+            { bookName: BOOK, uid: 0, name: 'Orla', isHeld: true },
+        ]);
+        expect(outcomes).toEqual(['changed', 'unchanged', 'no_keys', 'no_entry', 'changed', 'changed']);
+        expect(stored[BOOK]).toEqual({ 0: ['old keys', 'Ysolde', 'Orla'], 1: ['wardens'], 9: ['gone'] });
+        expect(stored['Desert Atlas']).toEqual({ 5: ['dunes'] });
+        expect(storedTitles[BOOK][0]).toBe('Lighthouse');
+        expect(routeCalls.filter(call => call.url.endsWith('/read')).map(call => call.request.books)).toEqual([[BOOK, 'Desert Atlas']]);
+        expect(keysModule.keyStateOf(BOOK, '0')).toEqual({ status: 'ready', keys: ['old keys', 'Ysolde', 'Orla'] });
+        expect(host.ask).not.toHaveBeenCalled();
+    });
+
+    it('changes no key while LoreBase writes', async () => {
+        await selectBooks();
+        let answer;
+        host.ask = vi.fn(() => new Promise(resolve => { answer = resolve; }));
+        const writing = keysModule.writeKeys(BOOK, [entry(1, 'Tidewardens')], QDRANT);
+        await vi.waitFor(() => expect(host.ask).toHaveBeenCalled());
+
+        await expect(storage.setNamesInLoreBaseKeys([{ bookName: BOOK, uid: 0, name: 'Ysolde', isHeld: true }])).rejects.toThrow(STILL_WRITING);
+        expect(stored[BOOK][0]).toEqual(['old keys']);
         answer(answerWith(['tidewardens']));
         await writing;
     });

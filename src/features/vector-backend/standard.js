@@ -17,7 +17,7 @@
  * the slot's active key. With the plugin absent, insert, query and multi-collection search stop before any request
  * (refuseSillyTavernEmbeddingRoute); with it, multi-collection search queries each collection through the plugin.
  *
- * See Doc/dev_helper.md §15 for the full plugin dependency policy.
+ * See "The Similharity plugin" in Doc/technical/dev_helper.md for when the plugin is needed.
  *
  * !! DO NOT add any unconditional plugin calls here !!
  *
@@ -99,43 +99,21 @@ async function getProviderSpecificParams(settings, isQuery = false) {
 const RELOAD_FOR_PLUGIN = 'The Standard backend started without finding Similharity, so reload the page to let it find the plugin.';
 
 // ----------------------------------------------------------------------------
-// Per-collection coalesce + queue for plugin safety
+// One write at a time per collection, for the plugin's sake
 // ----------------------------------------------------------------------------
 // The similharity plugin's standard/Vectra path does NOT synchronize concurrent
 // writes to the same collection. Concurrent POSTs to /chunks/insert each load →
 // mutate → write the same JSON-backed index file, and they race. Under load the
 // client gets truncated-JSON 500s (`Unexpected non-whitespace character after
 // JSON at position X`, X varying with the file size at corruption time) and the
-// Vectra index on disk is corrupted. Parallel-split insert
-// (vector_group_embedding_call unchecked) fires N concurrent single-item POSTs
-// per batch — failure containment on Qdrant, fatal for Vectra.
+// Vectra index on disk is corrupted.
 //
-// Two layers working together prevent it:
-//
-//   1. COALESCE — single-item calls arriving for the same collection within a
-//      tiny window (COALESCE_DELAY_MS) get merged back into one batched POST,
-//      the wire shape vector_group_embedding_call produces, without the user
-//      having to enable it. Faster healthy-case throughput than queueing
-//      single items (~5s vs ~27s/wave), and no log noise from hedge fires
-//      that can't help anyway.
-//
-//   2. QUEUE — serializes the resulting batched POSTs per collection. Needed
-//      to handle:
-//        - Hedge duplicates (15s later they'd fire a 2nd coalesced POST that
-//          would race the primary if not serialized)
-//        - Multi-item calls (group_embedding_call=true) that bypass coalesce
-//        - Any other code path that calls insertVectorItems concurrently
-//      Plugin only ever sees 1 in-flight write per collection.
-//
-// Different collections still run in parallel — both maps are keyed by
-// collectionId so unrelated work doesn't bottleneck. Coalesce + queue are
-// transparent to callers of insertVectorItems.
-const _pendingCoalesce = new Map();   // collectionId → { items, resolvers, settings, abortSignal, timer }
+// So every insert waits for the one in flight for its collection (_queuedInsert),
+// and the plugin only ever sees 1 write per collection at a time: a run's batches,
+// a hedge copy sent 15 s after the first call, and callers writing at once alike.
+// Different collections still run in parallel, as the queue is keyed by
+// collectionId. Callers of insertVectorItems never see it.
 const _vectraWriteQueues = new Map(); // collectionId → Promise (latest tail)
-const COALESCE_DELAY_MS = 5;          // Wave debounce. Parallel-split fires N
-                                      // callers within microseconds; 5ms is
-                                      // enough to catch the whole wave without
-                                      // perceptibly delaying solo calls.
 
 export class StandardBackend extends VectorBackend {
     constructor() {
@@ -223,76 +201,15 @@ export class StandardBackend extends VectorBackend {
     }
 
     /**
-     * Insert vector items into a collection
-     * Uses plugin API if available (for metadata support), falls back to native ST API
-     */
-    /**
-     * Public insert entry point. Two-layer safety mechanism for the
-     * similharity-plugin Vectra path — see top-of-file comment on
-     * `_pendingCoalesce` for the full rationale.
-     *
-     * Single-item calls (from parallel-split's per-event POSTs) coalesce in
-     * a 5ms window into one batched call. Multi-item calls
-     * (from group_embedding_call mode) skip coalesce and go straight to the
-     * queue. Both paths converge at `_queuedInsert` which serializes per
-     * collection.
-     *
-     * Result on the wire: at most one POST per collection at a time,
-     * containing the entire wave's items. Matches production behavior.
-     *
-     * What this DOES change vs. naive parallel-split:
-     *   - Plugin sees 1 batched POST per wave instead of N concurrent ones
-     *   - Healthy-case throughput is much faster (~5s vs ~27s/wave)
-     *   - One stuck item in the batched embedding affects all callers of
-     *     that wave (same as production / group_embedding_call mode)
-     *
-     * What this does NOT change:
-     *   - Public API (signature unchanged)
-     *   - Different-collection inserts run in parallel (per-collection keys)
-     *   - Abort handling (checked at queue entry, propagates normally)
-     *   - Error propagation (each caller gets its own resolved Promise)
+     * Inserts vector items, through the plugin when it is there (it keeps their metadata), else
+     * through SillyTavern's own route. Each call is its own POST, queued behind the one in flight for
+     * its collection (`_queuedInsert`), so the plugin's Vectra path takes one write per collection at a
+     * time, and inserts into different collections run in parallel. Abort is checked again when a
+     * call's turn comes.
      */
     async insertVectorItems(collectionId, items, settings, abortSignal = null) {
         if (items.length === 0) return;
-
-        if (items.length > 1) {
-            // Multi-item call (e.g. user has vector_group_embedding_call=true).
-            // No coalescing needed; the wave already arrived pre-batched. Skip
-            // to the queue so it still serializes against any other in-flight
-            // writes for the same collection.
-            return this._queuedInsert(collectionId, items, settings, abortSignal);
-        }
-
-        // Single-item call — coalesce with any siblings arriving within
-        // COALESCE_DELAY_MS. Parallel-split's Promise.allSettled wave fires N
-        // callers within microseconds, so the 5ms window catches the entire
-        // burst.
-        return new Promise((resolve, reject) => {
-            let pending = _pendingCoalesce.get(collectionId);
-            if (!pending) {
-                pending = {
-                    items: [],
-                    resolvers: [],
-                    settings,         // First caller's settings. All siblings
-                    abortSignal,      // in a parallel-split wave come from the
-                                      // same outer call → identical objects.
-                    timer: null,
-                };
-                _pendingCoalesce.set(collectionId, pending);
-                pending.timer = setTimeout(() => {
-                    _pendingCoalesce.delete(collectionId);
-                    // Hand the merged batch off to the queue. Resolution
-                    // fan-out happens here: all coalesced callers see the
-                    // same success/failure from the single underlying call.
-                    this._queuedInsert(collectionId, pending.items, pending.settings, pending.abortSignal).then(
-                        () => pending.resolvers.forEach(r => r.resolve()),
-                        (err) => pending.resolvers.forEach(r => r.reject(err)),
-                    );
-                }, COALESCE_DELAY_MS);
-            }
-            pending.items.push(items[0]);
-            pending.resolvers.push({ resolve, reject });
-        });
+        return this._queuedInsert(collectionId, items, settings, abortSignal);
     }
 
     /**

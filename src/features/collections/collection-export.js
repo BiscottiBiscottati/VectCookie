@@ -45,7 +45,7 @@ import { readErrorBody } from '../../shared/server-error-text.js';
 // ============================================================================
 
 // Scope resolution: getEffectiveScope in src/features/collections/collection-metadata.js, the single
-// source of truth — see Doc/collection_helper.md (scope handling).
+// source of truth — see Doc/technical/collection_helper.md (scope handling).
 
 // ============================================================================
 // CONSTANTS
@@ -67,7 +67,7 @@ export function exportFileKind(data) {
 }
 
 // Backend-name helpers (normalizeBackendForId, remapCollectionIdToBackend) come from
-// src/shared/collection-ids.js, the single source of truth — see Doc/collection_helper.md
+// src/shared/collection-ids.js, the single source of truth — see Doc/technical/collection_helper.md
 // (single-source-of-truth rule).
 
 // ============================================================================
@@ -149,6 +149,35 @@ export async function fetchPortableChunks(collectionId, settings) {
     });
 }
 
+// How an export works out the windows read it writes for EventBase's pointer: index.js hands it EventBase's
+// windowsReadForExport at startup, so this feature does not import eventbase.
+let eventBaseWindowsForExport = null;
+
+/**
+ * Sets how an export works out the windows read it writes for EventBase's pointer.
+ * @param {(recordWindows: string[], chunks: object[]) => string[]} windowsRead
+ */
+export function setEventBaseWindowsForExport(windowsRead) {
+    eventBaseWindowsForExport = windowsRead;
+}
+
+/**
+ * EventBase's pointer as a file carries it: every window read, the record's and those the exported events show, so
+ * the file stands on its own on any backend, and no trim mark, as the imported record lists them all.
+ *
+ * @param {object} progress - The collection's eventbaseProgress
+ * @param {object[]} chunks - The exported points
+ * @returns {object}
+ */
+function exportedEventBaseProgress(progress, chunks) {
+    if (!eventBaseWindowsForExport) throw new Error('no windows-read function set: index.js calls setEventBaseWindowsForExport() at startup');
+    const parts = { ...progress };
+    delete parts.isTrimmed;
+    const extractedWindows = eventBaseWindowsForExport(parts.extractedWindows ?? [], chunks);
+    if (extractedWindows.length > 0) parts.extractedWindows = extractedWindows;
+    return parts;
+}
+
 /**
  * Exports a single collection to a portable JSON format (includes vectors)
  * @param {string} collectionId - The collection to export
@@ -212,7 +241,7 @@ export async function exportCollection(collectionId, settings, collectionInfo = 
                 description: collectionMeta.description || '',
                 contentType: collectionMeta.contentType || detectContentType(collectionId),
                 // collectionMeta.scope is auto-resolved by getCollectionMeta
-                // — see Doc/collection_helper.md (scope handling).
+                // — see Doc/technical/collection_helper.md (scope handling).
                 scope: collectionMeta.scope,
                 tags: collectionMeta.tags || [],
                 color: collectionMeta.color,
@@ -225,7 +254,7 @@ export async function exportCollection(collectionId, settings, collectionInfo = 
                 storyEntityMerges: collectionMeta.storyEntityMerges || {},
                 storyEntityHiddenNames: collectionMeta.storyEntityHiddenNames || [],
                 // EventBase's pointer, how far it has read the chat into this collection, so its import carries on from there
-                ...(collectionMeta.eventbaseProgress ? { eventbaseProgress: collectionMeta.eventbaseProgress } : {}),
+                ...(collectionMeta.eventbaseProgress ? { eventbaseProgress: exportedEventBaseProgress(collectionMeta.eventbaseProgress, chunks) } : {}),
                 // Entity-Lore's record of the entries written from these events, and of the names it checked
                 ...(collectionMeta.entityLore ? { entityLore: collectionMeta.entityLore } : {}),
             },
@@ -518,7 +547,7 @@ export async function importCollection(exportData, settings, options = {}) {
     // Re-home the imported collection onto the current setup by rewriting both
     // identity segments of the ID to match local state:
     //   backend — e.g. vf_eventbase_qdrant_wanderer_... → vf_eventbase_standard_wanderer_...
-    //   handle  — e.g. vf_eventbase_standard_wanderer_... → vf_eventbase_standard_rabbit_...
+    //   handle  — e.g. vf_eventbase_standard_wanderer_... → vf_eventbase_standard_heron_...
     // Without the handle rewrite the collection keeps the exporter's persona and the
     // DB-browser persona filter hides it from the importing user (creatorHandle never
     // matches). See remapCollectionIdToHandle + the creatorHandle stamp below.
@@ -670,9 +699,9 @@ export async function importCollection(exportData, settings, options = {}) {
         progressTracker.updateProgress(4, 'Saving metadata...');
 
         // Import is treated as a conversion → activation state must start fresh.
-        // Clear any chat locks from a prior collection with the same ID first so the
-        // chat_lock_index reverse map stays consistent; lockedToCharacterIds + autoSync
-        // are zeroed via importedMeta below (no reverse map to maintain).
+        // Clear the chat locks of a prior collection with the same ID first, so the
+        // chat_lock_index reverse map stays consistent; its character locks and autoSync
+        // are zeroed via importedMeta below.
         clearCollectionLock(registryKey);
 
         // An export of a collection with no typed name carries its ID as the name. Only a
@@ -687,7 +716,7 @@ export async function importCollection(exportData, settings, options = {}) {
             description: sourceCollection.description || '',
             // Import side: sourceCollection comes from the export file payload
             // (not getCollectionMeta), so its scope is untrusted. Use the
-            // canonical resolver explicitly. See Doc/collection_helper.md.
+            // canonical resolver explicitly. See Doc/technical/collection_helper.md.
             scope: getEffectiveScope(collectionId, sourceCollection),
             tags: sourceCollection.tags || [],
             color: sourceCollection.color,

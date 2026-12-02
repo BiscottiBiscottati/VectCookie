@@ -63,7 +63,7 @@ vi.mock('../src/features/collections/index.js', async () => {
         registerCollection: vi.fn((key) => { if (!host.registry.includes(key)) host.registry.push(key); }),
         getCollectionLocks: locksOf,
         // As the Database Browser's Active here: a chat lock counts on a collection scoped to chats.
-        isCollectionActiveForContextAnyKey: (keys, { chatId }) => keys.some(key => key && host.scopes.get(key) !== 'character' && locksOf(key).includes(chatId)),
+        isCollectionActiveHere: (key, { chatId }) => host.scopes.get(key) !== 'character' && locksOf(key).includes(chatId),
         isCollectionEnabled: key => !host.paused.has(key),
         setCollectionLock: vi.fn((key, chatId) => host.locks.set(key, [...new Set([...locksOf(key), chatId])])),
         removeCollectionLock: vi.fn((key, chatId) => host.locks.set(key, locksOf(key).filter(id => id !== chatId))),
@@ -282,6 +282,14 @@ describe('the collections locked in beside the chat\'s own', () => {
             otherChats: [{ registryKey: OTHER_CHAT, collectionId: OTHER_CHAT.slice(7), isPaused: true }],
             archives: [{ registryKey: ARCHIVE, collectionId: ARCHIVE.slice(7), isPaused: false }],
         });
+    });
+
+    it('read the pause under the registry key alone: one an older version saved under the bare ID does not count', () => {
+        host.locks.set(OTHER_CHAT, [CHAT_ID]);
+        host.paused.add(OTHER_CHAT.slice(7));
+        expect(chatCollections.sharedCollectionsLockedHere().otherChats).toEqual([
+            { registryKey: OTHER_CHAT, collectionId: OTHER_CHAT.slice(7), isPaused: false },
+        ]);
     });
 
     it('are none with no chat open', () => {

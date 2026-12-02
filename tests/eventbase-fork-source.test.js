@@ -26,7 +26,7 @@ vi.mock('../src/features/collections/index.js', () => ({
     getCollectionMeta: vi.fn(),
     registerCollection: vi.fn(),
     // A lock as the Database Browser's Active here reads it: here, to the parent chat.
-    isCollectionActiveForContextAnyKey: (keys, { chatId }) => chatId === 'Harbor Night' && keys.some(key => host.lockedToParent.has(key)),
+    isCollectionActiveHere: (key, { chatId }) => chatId === 'Harbor Night' && host.lockedToParent.has(key),
     removeCollectionLock: vi.fn(),
     setCollectionLock: vi.fn(),
     setCollectionMeta: vi.fn(),
@@ -40,7 +40,8 @@ vi.mock('../src/features/eventbase/eventbase-store.js', () => ({
     setVectorizationTip: vi.fn(),
     getCollectionWindowSize: vi.fn(),
     setCollectionWindowSize: vi.fn(),
-    readEventBaseProgress: registryKey => ({ extractedWindows: host.windows[registryKey] ?? [] }),
+    loadEventWindows: vi.fn(async () => ({ isRead: true })),
+    windowsReadOf: registryKey => host.windows[registryKey] ?? [],
 }));
 // Other chats' collections locked to the branch, never its own (sharedCollectionsLockedHere).
 vi.mock('../src/features/eventbase/eventbase-chat-collections.js', () => ({

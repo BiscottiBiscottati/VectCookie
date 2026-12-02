@@ -22,7 +22,7 @@ import {
 import {
     decidedCountOf, ensureLoreSelection, getLoreBook, loreSelectionsOf, newLoreSelection, selectionInUse, setLoreSelectionLock,
 } from './lorebase-books.js';
-import { activeBookNames } from './lorebase-reply-core.js';
+import { activeBookNames, decidedEntries } from './lorebase-reply-core.js';
 import { isSelectionLockedTo, unionOfSelections } from './lorebase-selections-core.js';
 
 // The places a World Info scan loads the open chat's books from, in their order: SillyTavern's own, then the books added
@@ -205,11 +205,22 @@ export function selectionInUseHere(bookName) {
 }
 
 /**
+ * The uids of a book's entries LoreBase decides in the open chat (decidedEntries, by the selection in use here): those
+ * Jev may pick for this chat's replies, reading their titles and keys. None for a book with no selection in use here.
+ * @param {string} bookName
+ * @param {{entries?: object}|null} book - The book as loadWorldInfo gives it
+ * @returns {Set<string>}
+ */
+export function decidedUidsHere(bookName, book) {
+    return new Set(decidedEntries(book, selectionInUseHere(bookName)).map(entry => String(entry.uid)));
+}
+
+/**
  * Where a key run locks the books it writes keys for (§6.1 of lorebook-multi-vector.md): the chat open as the run
  * starts, and each book that chat loads with where its selection is in use (whereFor), read then, so that a chat opened
  * while the run goes is never the one locked. Null with no chat open.
- * @param {Iterable<string>} [booksWithChosenLocks] - Books whose lock the user set on the selection screen that started
- *   the run: they keep the locks the user set
+ * @param {Iterable<string>} [booksWithChosenLocks] - Books whose locks were chosen where the run started, by the user on
+ *   the selection screen or by the extension that asked through the public API: they keep their locks as set
  * @returns {{chatId: string, whereByBook: Map<string, ReturnType<typeof whereFor>>}|null}
  */
 export function keyRunLockPlace(booksWithChosenLocks = []) {
@@ -350,9 +361,7 @@ export function useLoreSelectionHere(bookName, selectionId) {
  */
 export function newLoreSelectionHere(bookName, sourceSelectionId = null) {
     const { chatId } = lockTarget();
-    const selection = loreSelectionsOf(bookName).length
-        ? newLoreSelection(bookName, sourceSelectionId ?? selectionInUseHere(bookName)?.id ?? null)
-        : ensureLoreSelection(bookName);
+    const selection = newLoreSelection(bookName, sourceSelectionId ?? selectionInUseHere(bookName)?.id ?? null);
     if (chatId) setLoreSelectionLock(bookName, selection.id, { chatId }, true);
     return selection;
 }

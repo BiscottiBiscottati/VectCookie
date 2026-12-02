@@ -129,14 +129,13 @@ function embeddingCard() {
                 ],
                 hintMarkup: hint({ text: 'Most embedding calls per interval. 0: no limit. Local providers are never limited.' }),
             })}
-            ${switchRow({ id: 'VectFox_vector_group_embedding_call', title: 'Group embedding calls', description: 'One request per batch, cheaper. Off: one per text, so a stuck text stalls only itself.' })}
             ${field([
                 fieldLabel({ text: 'Insert batch size', forId: 'VectFox_insert_batch_size', hasHelp: true }),
                 sliderNumber({ id: 'VectFox_insert_batch_size', min: 10, max: 100, step: 10, title: 'Batch size' }),
                 hint({ text: 'Texts per embedding request. Local servers always send one.' }),
-                detail({ text: 'It counts only while Group embedding calls is on or a rate limit is set. Events come in small batches, so it barely touches them.' }),
+                detail({ text: 'Lower it when a provider struggles.' }),
             ])}
-            ${switchRow({ id: 'VectFox_vector_hedge_enabled', title: 'Hedge slow calls', description: 'A call silent for 15 s is sent again, and the first answer wins. OpenRouter and vLLM only.' })}
+            ${switchRow({ id: 'VectFox_vector_hedge_enabled', title: 'Hedge slow calls', description: 'Resends a call silent for 15 s, first answer wins. Only OpenRouter, vLLM, Custom profiles.' })}
         </div>
     </section>`;
 }
@@ -194,6 +193,7 @@ function retrievalCard({ retrievalTimeout }) {
     return `<section class="vfx-card">
         ${cardHeader({ icon: 'fa-magnifying-glass', title: 'Retrieval', description: 'What each turn searches with, and which events it keeps.' })}
         <div class="vfx-card-body vfx-grid">
+            ${switchRow({ id: 'VectFox_should_search_eventbase_on_reply', title: 'Search memory on each reply', description: 'Off: replies search nothing and get no memory block, for /vf-search to place.', isSpan: true })}
             ${field([fieldLabel({ text: 'Query depth', forId: 'VectFox_query_depth' }), sliderNumber({ id: 'VectFox_query_depth', min: 1, max: 20, step: 1, title: 'Query depth' }), hint({ text: 'How many recent messages make up the search text.' })])}
             ${field([fieldLabel({ text: 'Start after', forId: 'VectFox_min_chat_length' }), input({ id: 'VectFox_min_chat_length', type: 'number', min: 0, max: 100, step: 1, placeholder: '0' }), hint({ text: 'Messages a chat needs before memory is injected. 0: from the first.' })])}
             ${field([

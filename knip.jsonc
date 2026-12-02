@@ -13,14 +13,14 @@
         "tests/**/*.{js,mjs}",
         "scripts/**/*.mjs",
         "tools/**/*.mjs",
-        // The public API's sample consumer, page code another extension would ship (Doc/public-api.md).
+        // The public API's sample consumer, page code another extension would ship (Doc/developers/public-api.md).
         "tools/public-api-sample/**/*.js"
     ],
     // An export used inside its own file is not dead; only one that nothing uses is.
     "ignoreExportsUsedInFile": true,
     // SillyTavern's own modules: by relative paths that leave this repo, or by URL from e2e page code.
     "ignoreUnresolved": [
-        "^(\\.\\./){3,}(script|extensions|constants|itemized-prompts|shared|openai|popup|secrets|textgen-settings|tokenizers|user|utils|world-info)\\.js$",
+        "^(\\.\\./){3,}(script|extensions|constants|itemized-prompts|shared|openai|popup|secrets|slash-commands/SlashCommandReturnHelper|textgen-settings|tokenizers|user|utils|world-info)\\.js$",
         "^/(script|scripts/extensions|scripts/utils)\\.js$"
     ]
 }

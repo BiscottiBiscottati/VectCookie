@@ -49,9 +49,9 @@ export const COLLECTION_TYPES = {
 
 /** Collection scopes: `'chat'` or `'character'`, the two the Vectorize Content
  * modal offers (`UNKNOWN` marks unparseable IDs, which `getEffectiveScope` then
- * defaults to `'character'`). There is no global scope: `loadAllCollections`
- * (collection-loader.js) rewrites a stored `scope: 'global'` to `'character'`
- * on first read, so do not add a GLOBAL constant.
+ * defaults to `'character'`). There is no global scope: a stored `scope: 'global'`
+ * reads as the scope its ID gives (getEffectiveScope in collection-metadata.js),
+ * so do not add a GLOBAL constant.
  */
 export const COLLECTION_SCOPES = {
     CHARACTER: 'character',
@@ -71,7 +71,7 @@ export const KNOWN_BACKEND_LABELS = Object.freeze(['standard', 'qdrant', 'vectra
  * Normalize backend names used in IDs.
  * Keeps old alias "vectra" mapped to "standard" to avoid split IDs.
  * Exported (was private) so collection-export.js and any other caller stops
- * rolling its own version. See Doc/collection_helper.md (single-source-of-truth rule).
+ * rolling its own version. See Doc/technical/collection_helper.md (single-source-of-truth rule).
  *
  * @param {string} backend
  * @returns {string} normalized backend label suitable for use in a collection ID
@@ -130,7 +130,7 @@ export function remapCollectionIdToBackend(collectionId, targetBackend) {
 
     for (const prefix of Object.values(COLLECTION_PREFIXES)) {
         if (!collectionId.startsWith(prefix)) continue;
-        const rest = collectionId.slice(prefix.length); // e.g. 'standard_rabbit_chat_uuid'
+        const rest = collectionId.slice(prefix.length); // e.g. 'standard_heron_chat_uuid'
         for (const srcBackend of KNOWN_BACKEND_LABELS) {
             if (rest.startsWith(srcBackend + '_')) {
                 const normalizedSrc = normalizeBackendForId(srcBackend);
@@ -170,29 +170,48 @@ export function remapCollectionIdToBackend(collectionId, targetBackend) {
  */
 export function remapCollectionIdToHandle(collectionId, targetHandle) {
     const sanitizedTarget = sanitizeHandleId(targetHandle);
+    const split = splitAtHandle(collectionId);
+    if (!split) return collectionId; // unknown format — leave unchanged
 
-    for (const prefix of Object.values(COLLECTION_PREFIXES)) {
-        if (!collectionId.startsWith(prefix)) continue;
-        let rest = collectionId.slice(prefix.length); // 'qdrant_wanderer_char_uuid' or 'wanderer_char_uuid'
+    const sepIdx = split.rest.indexOf('_');
+    if (sepIdx <= 0) return collectionId; // no handle segment (legacy / malformed)
+    const oldHandle = split.rest.slice(0, sepIdx);
+    return oldHandle === sanitizedTarget
+        ? collectionId // no-op
+        : split.head + sanitizedTarget + split.rest.slice(oldHandle.length);
+}
 
-        // Skip the optional backend segment if present so we land on the handle.
-        let backendPart = '';
-        for (const b of KNOWN_BACKEND_LABELS) {
-            if (rest.startsWith(b + '_')) {
-                backendPart = b + '_';
-                rest = rest.slice(backendPart.length);
-                break;
-            }
-        }
+/**
+ * Whether a VectFox collection's ID names the persona handle given as the one it was made under: the part after its
+ * prefix and optional backend starts with the handle and an underscore, as the ID builders write it. A handle can hold
+ * underscores itself (sanitizeHandleId), so the test is on the start, never on one segment. False for an ID with no
+ * VectFox prefix.
+ *
+ * @param {string} collectionId - A bare collection ID
+ * @param {string} handle - A persona handle, as sanitizeHandleId gives it
+ * @returns {boolean}
+ */
+export function isCollectionIdOfHandle(collectionId, handle) {
+    if (typeof collectionId !== 'string' || !handle) return false;
+    const split = splitAtHandle(collectionId.toLowerCase());
+    return Boolean(split) && split.rest.startsWith(`${String(handle).toLowerCase()}_`);
+}
 
-        const sepIdx = rest.indexOf('_');
-        if (sepIdx <= 0) return collectionId; // no handle segment (legacy / malformed)
-        const oldHandle = rest.slice(0, sepIdx);
-        return oldHandle === sanitizedTarget
-            ? collectionId // no-op
-            : prefix + backendPart + sanitizedTarget + rest.slice(oldHandle.length);
-    }
-    return collectionId; // unknown format — leave unchanged
+/**
+ * A VectFox collection ID cut where its handle starts: `head`, its prefix and the optional backend after it
+ * ('vf_eventbase_qdrant_'), and `rest`, from the handle on ('wanderer_char_uuid'). null for an ID with no VectFox prefix.
+ *
+ * @param {string} collectionId
+ * @returns {{head: string, rest: string}|null}
+ */
+function splitAtHandle(collectionId) {
+    const prefix = Object.values(COLLECTION_PREFIXES).find(candidate => collectionId.startsWith(candidate));
+    if (!prefix) return null;
+    const rest = collectionId.slice(prefix.length);
+    const backend = KNOWN_BACKEND_LABELS.find(label => rest.startsWith(`${label}_`));
+    return backend
+        ? { head: `${prefix}${backend}_`, rest: rest.slice(backend.length + 1) }
+        : { head: prefix, rest };
 }
 
 /**
@@ -515,11 +534,9 @@ export function parseCollectionId(collectionId) {
 }
 
 /**
- * Extracts backend and source from a registry key
- * Registry keys can be:
- * - "backend:source:collectionId" (new format)
- * - "source:collectionId" (migration format)
- * - "collectionId" (legacy format)
+ * Splits a registry key into its backend and its bare collection ID. A registry key is "backend:collectionId", its
+ * backend one of standard, vectra or qdrant; anything else is a bare ID from before registry keys, given back whole
+ * with a null backend. `source` is always null.
  *
  * @param {string} registryKey Registry key to parse
  * @returns {{backend: string|null, source: string|null, collectionId: string}} Parsed key

@@ -5,16 +5,23 @@
 // src/index.js runs the reply step (runEventBaseReplyStep) from the manifest's generation interceptor and auto-sync
 // (synchronizeChat) on chat events, hands clearCachesForDeletedOrImportedCollection to collection deletion and
 // import, and sets the listeners told of runs, removals and the collection in use (setEventBaseListeners,
-// followCollectionInUse); the Database Browser tells them of the events it deletes (announceEventsRemoved); src/app/
-// runs ensureEventBaseIndexes at startup. The settings panel opens
-// Vectorize Content and runs Sync chat and the auto-sync catch-up. The Database Browser runs a collection's StoryArc
+// followCollectionInUse); the Database Browser's Chunk Visualizer writes an event's new text, a field alone and deletes
+// events through EventBase's route for an edit of its events (writeEventText, writeStoredFields, deleteEventPoints),
+// which tells them of the events it deletes; src/app/ runs ensureEventBaseIndexes at startup. The settings panel opens
+// Vectorize Content and runs Sync chat and the auto-sync catch-up. The slash commands read the open chat's status as
+// the AutoSync page does (getChatAutoSyncStatus), search as a reply (searchEventBaseAsReply, which the public API's
+// eventBase.search() runs too), and run Sync chat and a stretch named by message IDs (syncOpenChat,
+// vectorizeOpenChatStretch), which answer in READ_OUTCOME's words. The Database Browser runs a collection's StoryArc
 // link actions and Compact collection here. The public API answers which chat is open and the collection it uses from
-// openChatCollectionInUse, and reads a collection's events and removals after a change number from readEventFeed.
+// openChatCollectionInUse, lists the chat's collections from chatOwnCollections and collectionInUse, reads a
+// collection's events and removals after a change number from readEventFeed, and edits and deletes events by their
+// event IDs through the same route (writeEventFields, readEventsById, deleteEventPoints).
 //
 // Re-exports only. Code outside this folder imports the feature here, never its files (.dependency-cruiser.cjs).
 export { testAgentModeConnection, testStoryArcConnection } from './agentic-retrieval.js';
-export { backfillCurrentChatWithProgress, openContentVectorizer, syncOpenChat } from './content-vectorizer.js';
-export { announceEventsRemoved, setEventBaseListeners } from './eventbase-announcements.js';
+export { backfillCurrentChatWithProgress, openContentVectorizer, syncOpenChat, vectorizeOpenChatStretch } from './content-vectorizer.js';
+export { READ_OUTCOME } from './content-vectorizer-core.js';
+export { setEventBaseListeners } from './eventbase-announcements.js';
 export {
     askWhichChatCollection, chatOwnCollections, collectionInUse, followCollectionInUse, lockCollectionToOpenChat,
     openChatCollectionInUse, showNoCollectionInUse, useChatCollection,
@@ -22,10 +29,12 @@ export {
 export { describeCompaction } from './eventbase-compaction-core.js';
 export { compactCollection, planCollectionCompaction } from './eventbase-compaction.js';
 export { synchronizeChat } from './eventbase-chat-sync.js';
+export { deleteEventPoints, readEventsById, writeEventFields, writeEventText } from './eventbase-event-edits.js';
 export { testEventBaseConnection } from './eventbase-extractor.js';
 export { readEventFeed } from './eventbase-feed.js';
+export { writeStoredFields } from './eventbase-write-turns.js';
 export { findEventBaseForkSource, forkEventBaseFromSource } from './eventbase-fork.js';
-export { clearInterceptorPrompts, runEventBaseReplyStep } from './eventbase-reply.js';
+export { clearInterceptorPrompts, runEventBaseReplyStep, searchEventBaseAsReply } from './eventbase-reply.js';
 export { packTimelineSortKey } from './eventbase-schema.js';
 export {
     FAR_BEHIND_WINDOW_COUNT,
@@ -33,10 +42,12 @@ export {
     clearCachesForDeletedOrImportedCollection,
     countWindowsBehind,
     ensureEventBaseIndexes,
-    eventPointHash,
     getVectorizationTip,
+    loadEventWindows,
+    readEventBaseProgress,
     stampAutoSyncMarker,
 } from './eventbase-store.js';
+export { windowsReadForExport } from './eventbase-window-record-core.js';
 export {
     getAutoSyncWindowSize,
     getChatAutoSyncStatus,
@@ -48,7 +59,7 @@ export { isStoryArcActive } from './story-arc-core.js';
 export { readEntityMerges } from './story-arc-entities.js';
 export { buildEntityNameWriter, eventsNamingEntity, filterEntities, holdsName, listEntities, withKeptEntityNames } from './story-arc-entity-core.js';
 export { readStoryLanguage } from './story-language.js';
-export { STORY_LINKS_FILE_TYPE, describeStoryLinkCoverage, describeStoryLinksImport, inTimelineOrder, linkParallelCallsOf } from './story-arc-links-core.js';
+export { STORY_LINKS_FILE_TYPE, describeStoryLinkCoverage, describeStoryLinksImport, inTimelineOrder, linkParallelCallsOf, timelineValueOf } from './story-arc-links-core.js';
 export {
     buildCollectionLinksFile,
     deleteStoryLinks,

@@ -477,9 +477,9 @@ async function isQdrantReachable() {
  * (test marked ⏭️ in report, not failed) when ANY of these are true:
  *
  *   1. The Similharity plugin isn't installed — qdrant requires it
- *      (see Doc/dev_helper.md §15 plugin-dependency policy).
+ *      (see "The Similharity plugin" in Doc/technical/dev_helper.md).
  *   2. VectFox settings have no `qdrant_url` / `qdrant_host` configured —
- *      this is case 2 in §15's 3-environment matrix (plugin installed but
+ *      this is setup 2 of "The e2e tests in 3 setups" there (plugin installed but
  *      user runs standard backend only).
  *   3. Qdrant config is present but qdrant is not reachable — user had
  *      qdrant at some point but isn't actively using it now. Emits a
@@ -490,7 +490,7 @@ async function isQdrantReachable() {
  */
 async function skipIfQdrantUnavailable() {
     if (!(await isSimilharityPluginAvailable())) {
-        test.skip(true, 'Similharity plugin not installed — qdrant requires it. See Doc/dev_helper.md §15.');
+        test.skip(true, 'Similharity plugin not installed — qdrant requires it. See "The Similharity plugin" in Doc/technical/dev_helper.md.');
     }
     if (!(await hasQdrantConfig())) {
         test.skip(true, 'Qdrant URL/host not configured in VectFox settings (case 2: plugin-only standard backend usage).');
@@ -629,7 +629,7 @@ test('TEST 002 — Qdrant EventBase: insert + field check', async () => {
         console.log(`${TEST} Insert complete ✓`);
 
         try {
-            // Per Doc/collection_helper.md (canonical-API rule): use
+            // Per Doc/technical/collection_helper.md (canonical-API rule): use
             // getBackend so the shared singleton (with pluginAvailable +
             // Qdrant init already done) is returned.
             // A fresh `new QdrantBackend()` would skip that initialization.
@@ -852,7 +852,7 @@ test('TEST 004 — DB Browser: listing + delete (qdrant)', async () => {
         console.log(`${TEST} Inserted ${testItems.length} chunks → ${registryKey}`);
 
         try {
-            // Per Doc/collection_helper.md (canonical-API rule): use
+            // Per Doc/technical/collection_helper.md (canonical-API rule): use
             // getBackend so the shared, initialized singleton is returned. A
             // fresh `new QdrantBackend()` would skip the plugin probe and
             // Qdrant init that happens at first use.
@@ -996,7 +996,7 @@ test('TEST 006 — Standard EventBase: insert + parseEmbedText recovery', async 
         console.log(`${TEST} Insert complete ✓`);
 
         try {
-            // Per Doc/collection_helper.md (canonical-API rule): use
+            // Per Doc/technical/collection_helper.md (canonical-API rule): use
             // getBackend so the shared, initialized singleton is returned. A
             // fresh `new StandardBackend()` would have pluginAvailable=false
             // until initialize() runs — silently routing every call to the
@@ -1818,7 +1818,7 @@ test('TEST 013 — Synthetic E2E qdrant: EventBase round-trip', async () => {
 //
 // Why this test exists:
 //   Auto-sync's correctness rests on the WINDOW FINGERPRINT CACHE (see
-//   Doc/dev_helper.md §4 and Doc/collection_helper.md "Chat Auto-Sync").
+//   "The window record" in Doc/technical/auto-sync.md).
 //   Without it, every auto-sync trigger would re-extract every window from
 //   the beginning of chat — burning LLM tokens and duplicating events.
 //
@@ -2364,7 +2364,7 @@ test('TEST 016 — stampAutoSyncMarker smart placement (production-function smok
 //  `isCollectionEnabled` / `setCollectionEnabled` are the pause button.
 //  EventBase retrieval searches a live collection only when it is not paused
 //  and is locked to the current chat (`isCollectionEnabled`, then
-//  `isCollectionActiveForContextAnyKey`, in eventbase-workflow.js). A paused
+//  `isCollectionActiveHere`, in eventbase-chat-collections.js). A paused
 //  collection stays out even with its lock in place, and pausing never
 //  touches the lock.
 //
@@ -2564,7 +2564,7 @@ test('TEST 017 — Pause button (enabled=false) keeps a locked EventBase out of 
 //  TEST 019 — AutoSync refresh smoke: the refresh path does not mutate locks
 // ═══════════════════════════════════════════════════════════════════
 //
-//  Doc/collection_helper.md → "Manual vs auto-sync paths" calls out the
+//  Doc/technical/auto-sync.md, "Manual and automatic paths", calls out the
 //  load-bearing rule: `refreshAutoSyncCheckbox` must NEVER mutate lock
 //  state. It is a pure UI mirror — it reads collection state and updates
 //  `prop('checked', …)` / status text only. The forbidden footgun is
@@ -2836,21 +2836,17 @@ test('TEST 023 — Auto-sync settle/commit lag: swipes on active turn never extr
 
 
 // ═══════════════════════════════════════════════════════════════════
-// TESTS 024–026 — LLM-call path coverage (postChatCompletion)
+// TEST 024 — LLM-call path coverage (postChatCompletion)
 // ═══════════════════════════════════════════════════════════════════
 // TESTS 002–023 use SYNTHETIC inserts — they never touch the chat-completions
-// wire path. These three exercise the real path introduced when the four LLM
-// features (summarizer / EventBase / agentic / Auto-Reformat) were unified onto
+// wire path. This one exercises the real path the LLM features share,
 // src/features/llm-provider/llm-provider-call.js (postChatCompletion + parseJsonArrayFromLlm):
 //
 //   024  EventBase LLM extraction — real provider round-trip + parse/validate
-//   025  Auto-Reformat            — real provider, multi-entity split
-//   026  Acronym glossary         — pure, deployed-module smoke (no LLM)
 //
-// 024/025 make REAL LLM calls (cost tokens + a few seconds each). They soft-
-// SKIP when no summarization model is configured (Core → LLM Summarization),
-// so a box without a chat model keeps the serial suite moving. 026 is
-// deterministic and always runs.
+// 024 makes a REAL LLM call (costs tokens + a few seconds). It soft-
+// SKIPs when no summarization model is configured (Core → LLM Summarization),
+// so a box without a chat model keeps the serial suite moving.
 // ═══════════════════════════════════════════════════════════════════
 
 test('TEST 024 — EventBase LLM extraction: real provider round-trip (postChatCompletion)', async () => {

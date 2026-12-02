@@ -18,7 +18,7 @@ import {
     ensureCollectionMeta,
     getCollectionMeta,
     setCollectionMeta,
-    isCollectionActiveForContext,
+    isCollectionActiveHere,
 } from './collection-metadata.js';
 import { log } from '../../sillytavern/log.js';
 // Import from collection-ids.js - single source of truth for collection ID operations
@@ -159,7 +159,7 @@ export function registerCollection(collectionId) {
  * derivation when iterating the registry. Callers narrow the result by
  * collection-id prefix and/or these flags as their UX requires — they should
  * NOT re-derive ownership themselves and should NOT call
- * isCollectionActiveForContext when iterating the listing.
+ * isCollectionActiveHere when iterating the listing.
  *
  * Calls registerCollection(key) for every entry (idempotent) to guarantee the
  * `creatorHandle` stamp exists before the ownership check, even when callers
@@ -209,8 +209,8 @@ export function getCollectionListing(settings) {
             isOwn = collectionId.toLowerCase().includes(`_${ownHandle}_`);
         }
 
-        // Lock state lives at the registry-key form — match the writer side.
-        const isActive = isCollectionActiveForContext(registryKey, { chatId, characterId });
+        // Active here, by the locks saved under the registry key.
+        const isActive = isCollectionActiveHere(registryKey, { chatId, characterId });
 
         return { registryKey, collectionId, backend, meta, isOwn, isActive };
     });
@@ -489,8 +489,8 @@ function getCollectionDisplayName(collectionId, registryKey, metadata) {
                 return `💬 Chat: ${character.name}`;
             }
 
-            // Fallback: the ID before the chat's UUID, "qdrant_rabbit_assistant" of
-            // "qdrant_rabbit_assistant_503c1099-b769-41e7-8e15-0d652cd6d1b4", the same for the chat's later collections,
+            // Fallback: the ID before the chat's UUID, "qdrant_heron_assistant" of
+            // "qdrant_heron_assistant_503c1099-b769-41e7-8e15-0d652cd6d1b4", the same for the chat's later collections,
             // which end in the time each was made; with no chat UUID in the ID, the ID before its last underscore.
             const nameEnd = metadata.chatUUID ? chatId.lastIndexOf(`_${metadata.chatUUID}`) : chatId.lastIndexOf('_');
             if (nameEnd > 0) {
@@ -785,7 +785,8 @@ export async function cleanupCorruptedCollections() {
                     source: collection.source || 'transformers',
                     collectionId,
                     reason,
-                    registryKey: `${backend}:${collection.source}:${collectionId}`,
+                    // The key discovery registers a plugin collection under, so the registry entry goes with it.
+                    registryKey: buildRegistryKey(collectionId, backend),
                 });
             }
         }
@@ -983,24 +984,13 @@ export async function loadAllCollections(settings, autoDiscover = true) {
             log.trace(`VectFox: Loading collection: ${collectionId} (backend: ${registryBackend || 'unknown'}, source: ${registrySource || 'unknown'})`);
 
             // First check stored metadata for user-defined contentType (authoritative source)
-            const storedMeta = getCollectionMeta(registryKey) || getCollectionMeta(collectionId);
+            const storedMeta = getCollectionMeta(registryKey);
             const parsedMeta = parseCollectionId(collectionId);
-
-            // One-time migration: scope='global' is no longer supported. Rewrite to 'character'
-            // so the rest of the codebase only has to handle 'character' and 'chat'. The collection
-            // stays inactive until the user locks it in Collection Settings (its lock switch, or Manage locks).
-            if (storedMeta.scope === 'global') {
-                const collectionsMap = extension_settings?.vectfox?.collections || {};
-                const writeKey = collectionsMap[registryKey] ? registryKey : collectionId;
-                setCollectionMeta(writeKey, { scope: 'character' });
-                storedMeta.scope = 'character';
-                log.verbose(`VectFox: Migrated ${collectionId} from scope='global' to scope='character'`);
-            }
 
             // `storedMeta.scope` is already auto-resolved by getCollectionMeta
             // (always returns 'chat' or 'character', never null or 'unknown').
             // No defensive read needed here — the canonical resolution lives
-            // in getEffectiveScope. See Doc/collection_helper.md.
+            // in getEffectiveScope. See Doc/technical/collection_helper.md.
             const metadata = {
                 type: storedMeta.contentType || parsedMeta.type,
                 scope: storedMeta.scope,

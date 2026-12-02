@@ -7,19 +7,25 @@
  *
  * - the name check: one call for every candidate of a run, which says of each
  *   name whether it is a named character, not one, or another name of a
- *   character that has an entry or is another candidate of the same check;
+ *   character that has an entry, Entity-Lore's or another book's, or is another
+ *   candidate of the same check, never of one Allow again kept it apart from;
+ *   and a second for the names the first calls named, shown the other books'
+ *   author keys under their titles; a title is read as written, or bare of the
+ *   tags and note a model leaves off;
  * - the entry: one call per character, written new or again (a rewrite reads
  *   the entry as it stands), from the character's events or from the notes on
- *   them, in five sections under bracket headings, which LoreBase's splitter
- *   makes parts;
- * - the notes on one slice of an arc too long for one call.
+ *   them: a profile of who they are, not a summary of the story, in five
+ *   sections under bracket headings, which LoreBase's splitter makes parts;
+ * - the notes on one slice of an arc too long for one call: what it shows of who
+ *   the character is, and its biggest events, each list a share of the lines one
+ *   arc's notes hold, so the notes stop growing with the story.
  *
  * Every example in a prompt is generic; no prompt names a cast. Pure: no host
  * or feature imports.
  * ============================================================================
  */
 
-import { RECORD_STATE, isSameName } from './entity-lore-core.js';
+import { RECORD_STATE, bareTitle, isSameName } from './entity-lore-core.js';
 
 /** The name check's answers (§4.3). not_named and same_as are the record's own states, which withNameCheckAnswer takes. */
 export const NAME_CHECK_ANSWER = Object.freeze({ named: 'named', notNamed: RECORD_STATE.notNamed, sameAs: RECORD_STATE.sameAs });
@@ -28,13 +34,18 @@ export const NAME_CHECK_ANSWER = Object.freeze({ named: 'named', notNamed: RECOR
 const ENTRY_SECTIONS = Object.freeze([
     { name: 'Identity', holds: 'who they are: full name and other names, role, origin, what they are to the story' },
     { name: 'Personality', holds: 'how they think, act and speak, what they want and fear, as the events show it' },
-    { name: 'History', holds: 'their past before and during the story, in time order, in a few sentences' },
-    { name: 'Key events', holds: 'the events that changed them or the story, oldest first, one line each: when, what happened, their part, the outcome' },
+    { name: 'Background', holds: 'their past and where they come from: what happened to them before the story, and why, as the latest events tell it, in a few sentences; not a retelling of the story' },
+    { name: 'Key events', holds: 'the turning points of their story, oldest first, one event per line: when, what happened, their part, the outcome' },
     { name: 'Relationships', holds: 'each character they are tied to: the tie, how it came about, how it stands' },
 ]);
-// The entry's length (§4.4): starting values, tuned in V2.
+// The entry's length (§4.4): its words, and the lines of its [Key events].
 const ENTRY_WORDS = 600;
 const KEY_EVENT_LINES = 15;
+// A long arc's notes (§5.2): each of their two lists holds this many lines across the arc's slices, shared out among
+// them, and at least the fewest on each, so the notes stop growing with the story.
+const NOTES_LINES_PER_ARC = 60;
+const FEWEST_NOTES_LINES = 3;
+const notesLinesPerSlice = sliceCount => Math.max(FEWEST_NOTES_LINES, Math.ceil(NOTES_LINES_PER_ARC / sliceCount));
 // An answer with fewer of the section headings, or shorter once read, is not an entry (§4.4).
 const FEWEST_ENTRY_HEADINGS = 3;
 const SHORTEST_ENTRY_CHARACTERS = 100;
@@ -53,22 +64,36 @@ const TIME_RULE = 'Give a time as an event\'s "when" gives it. Never write an ev
 
 // ---------------------------------------------------------------------------- The name check (§4.3)
 
+// The second ask's title lines and rule (E5 of entity-lore-names-across-languages.md), as its trial N5 asked them.
+const KEYED_TITLES_HEADING = 'Entries already written for this story, by title, each with the other names and words its entry is keyed by:';
+const KEYED_ROLE_RULE = ' A job, a title or a role is not_named even when an entry is keyed by it.';
+
 /**
- * The name check's messages: the titles of the entries Entity-Lore wrote in this book, then each candidate with how
- * many events name it and one of those events, then what each answer means. Names in the list that are one character
- * are answered as one: named for the name with the most events, same_as it for the others, so only that name gets an
- * entry.
+ * The name check's messages: the titles of the entries written for the story, Entity-Lore's and those of every other
+ * book the chat loads (nameCheckTitles), then each candidate with how many events name it and one of those events, and
+ * under it the names Allow again kept it apart from (D18), then what each answer means. Names in the list that are one
+ * character are answered as one: named for the name with the most events, same_as it for the others, so only that name
+ * gets an entry. Two names kept apart are never same_as each other. With `keysByTitle`, the second ask (E5): each title
+ * with the author keys under it on a "Keyed by:" line, the heading saying so, and the not_named rule followed by one
+ * sentence: a job, a title or a role a key holds is not_named still.
  *
- * @param {{candidates: Array<{name: string, eventCount: number, eventLine: string}>, entryTitles: string[]}} check -
- *   candidates in the run's order, each with one event naming it as its line reads; entryTitles may be empty
+ * @param {{candidates: Array<{name: string, eventCount: number, eventLine: string, keptApartFrom?: string[]}>,
+ *   entryTitles: string[], keysByTitle?: Map<string, string[]>}} check - candidates in the run's order, each with one
+ *   event naming it as its line reads; entryTitles may be empty; keysByTitle only for the second ask, by the title as
+ *   entryTitles spells it
  * @returns {Array<{role: string, content: string}>}
  */
-export function nameCheckMessages({ candidates, entryTitles }) {
-    const titles = entryTitles.length
-        ? `Entries already written for this story, by title:\n${entryTitles.map(title => `- ${title}`).join('\n')}`
-        : 'Entries already written for this story: none.';
-    const names = candidates.map(({ name, eventCount, eventLine }, index) => `${index + 1}. ${name}: ${eventCount} ${eventCount === 1 ? 'event' : 'events'}. `
-        + `One of them: ${oneLine(eventLine)}`).join('\n');
+export function nameCheckMessages({ candidates, entryTitles, keysByTitle }) {
+    const titleLine = (title) => {
+        const keys = keysByTitle?.get(title) ?? [];
+        return keys.length ? `- ${title}\n  Keyed by: ${keys.join(', ')}` : `- ${title}`;
+    };
+    const heading = keysByTitle ? KEYED_TITLES_HEADING : 'Entries already written for this story, by title:';
+    const titles = entryTitles.length ? `${heading}\n${entryTitles.map(titleLine).join('\n')}` : 'Entries already written for this story: none.';
+    const apartLine = keptApartFrom => (keptApartFrom.length ? `\n   Not the same character as ${keptApartFrom.join(', ')}.` : '');
+    const names = candidates.map(({ name, eventCount, eventLine, keptApartFrom = [] }, index) => `${index + 1}. ${name}: ${eventCount} `
+        + `${eventCount === 1 ? 'event' : 'events'}. One of them: ${oneLine(eventLine)}${apartLine(keptApartFrom)}`).join('\n');
+    const isAnyKeptApart = candidates.some(candidate => candidate.keptApartFrom?.length);
     const prompt = [
         titles,
         '',
@@ -77,10 +102,11 @@ export function nameCheckMessages({ candidates, entryTitles }) {
         'For each name, answer whether it is the proper name of one individual character:',
         '- named: a personal name, a family name with a title (Lord Ashford, Captain Reyes, Mrs. Hale), or a nickname used as a name.',
         '- not_named: a job, a title with no name in it, a role or a description (a waitress, the bus driver, the boss, the captain, '
-            + 'the old man, the protagonist), a group (the guards, the villagers), or a pronoun.',
+            + 'the old man, the protagonist), a group (the guards, the villagers), or a pronoun.' + (keysByTitle ? KEYED_ROLE_RULE : ''),
         '- same_as: another name of a character who already has an entry, or of a character another name in this list names. '
             + 'Give that entry\'s title, or that name, exactly as written above. When names in this list are one character, '
-            + 'answer named for the one with the most events, and same_as with that name for each of the others.',
+            + 'answer named for the one with the most events, and same_as with that name for each of the others.'
+            + (isAnyKeptApart ? ' Two names marked not the same character are never same_as each other.' : ''),
         'Answer each name once, writing it exactly as written above.',
         'Return {"names": [{"name": "...", "answer": "named" | "not_named" | "same_as", "same_as": "<title or name>"}, ...]}',
     ].join('\n');
@@ -89,19 +115,32 @@ export function nameCheckMessages({ candidates, entryTitles }) {
 
 const textOf = value => (typeof value === 'string' ? value.trim() : '');
 
+/** The one title a same_as names once both are bare (bareTitle); none when no title is, or two titles are bare alike. */
+function titleNamedBare(entryTitles, sameAs) {
+    const bare = bareTitle(sameAs);
+    const named = bare ? entryTitles.filter(title => bareTitle(title) === bare) : [];
+    return named.length === 1 ? named[0] : undefined;
+}
+
 /**
  * The name check's answers, in the candidates' order. An item is read when it names a candidate, in any case, not
  * answered before, with one of the three answers; a same_as when it names an entry's title, or another candidate the
  * same answer calls named, so same_as never chains or points at itself, and names that title or that candidate as
- * written in the list. A candidate with no answer read stays due for the next run.
+ * written in the list; and when it names no title as written and no other candidate, for the one title it equals once
+ * both are bare (titleNamedBare), so a same_as writing the candidate's own name reads as the title that name is bare.
+ * A same_as naming a name the candidate is kept apart from (D18) reads as named, as the user said the two are not one
+ * character, `keptApartFrom` naming it; one naming a title of more than one entry links none, and is not read. A
+ * candidate with no answer read stays due, as a named one does.
  *
  * @param {unknown[]} items - The answer's records, as parseJsonArrayFromLlm reads them with `name` marking a record
- * @param {{candidates: Array<{name: string}>, entryTitles: string[]}} check - What nameCheckMessages asked
- * @returns {{answers: Array<{name: string, answer: string, sameAs?: string}>, unreadItemCount: number}} Each answer's
- *   name as the candidate's own
+ * @param {{candidates: Array<{name: string, keptApartFrom?: string[]}>, entryTitles: string[], sharedTitles?: string[]}}
+ *   check - What nameCheckMessages asked, and the titles of more than one entry (nameCheckTitles)
+ * @returns {{answers: Array<{name: string, answer: string, sameAs?: string, keptApartFrom?: string}>,
+ *   unreadItemCount: number}} Each answer's name as the candidate's own
  */
-export function readNameCheck(items, { candidates, entryTitles }) {
+export function readNameCheck(items, { candidates, entryTitles, sharedTitles = [] }) {
     const candidateOf = name => candidates.find(candidate => isSameName(candidate.name, name));
+    const otherCandidateOf = (candidate, name) => candidates.find(each => each !== candidate && isSameName(each.name, name));
     const read = new Map();
     let unreadItemCount = 0;
     for (const item of Array.isArray(items) ? items : []) {
@@ -122,11 +161,16 @@ export function readNameCheck(items, { candidates, entryTitles }) {
             answers.push({ name: candidate.name, answer: found.answer });
             continue;
         }
-        const title = entryTitles.find(each => isSameName(each, found.sameAs));
-        const other = candidateOf(found.sameAs);
-        const sameAs = title ?? (other && other !== candidate && isNamed(other) ? other.name : '');
-        if (sameAs) answers.push({ name: candidate.name, answer: NAME_CHECK_ANSWER.sameAs, sameAs });
-        else unreadItemCount += 1;
+        const exactTitle = entryTitles.find(each => isSameName(each, found.sameAs));
+        const other = exactTitle === undefined ? otherCandidateOf(candidate, found.sameAs) : undefined;
+        const title = exactTitle ?? (other ? undefined : titleNamedBare(entryTitles, found.sameAs));
+        const sameAs = title ?? (other && isNamed(other) ? other.name : '');
+        const isKeptApart = (candidate.keptApartFrom ?? []).some(name => isSameName(name, sameAs));
+        const isShared = title !== undefined && sharedTitles.some(shared => isSameName(shared, title));
+        if (!sameAs) unreadItemCount += 1;
+        else if (isKeptApart) answers.push({ name: candidate.name, answer: NAME_CHECK_ANSWER.named, keptApartFrom: sameAs });
+        else if (isShared) unreadItemCount += 1;
+        else answers.push({ name: candidate.name, answer: NAME_CHECK_ANSWER.sameAs, sameAs });
     }
     return { answers, unreadItemCount };
 }
@@ -134,29 +178,34 @@ export function readNameCheck(items, { candidates, entryTitles }) {
 // ---------------------------------------------------------------------------- The entry (§4.4, §5.2)
 
 /**
- * The entry's messages, new or written again: what it is read from (the character's events, one per line, or the
- * notes on them), the entry as it stands for a rewrite, then what to write, the five sections and the rules, and for
- * a rewrite how to keep what the entry holds.
+ * The entry's messages, new, caught up or written again (§4.4, §5.2): what it is read from (the character's events,
+ * one per line, or the notes on them; for a catch-up only those since the entry was last written), the entry as it
+ * stands for a catch-up or a rewrite, then what to write, the five sections and the rules, and for either how to keep
+ * what the entry holds, a catch-up's entry holding the story before its events.
  *
  * @param {object} entry
  * @param {string} entry.name - The character's kept name, the entry's title
  * @param {string[]} [entry.otherNames] - The character's other names: the merges' and those the name check matched to it
  * @param {string} entry.storyText - The events, one line each and oldest first, or the notes on them
  * @param {boolean} [entry.isFromNotes] - Whether storyText is the notes on the events (notesMessages)
- * @param {string|null} [entry.standingEntry] - The entry as it stands, on a rewrite
+ * @param {string|null} [entry.standingEntry] - The entry as it stands, on a catch-up or a rewrite
+ * @param {boolean} [entry.isCatchUp] - Whether storyText holds only the events since the standing entry was written; a
+ *   catch-up always has its standing entry
  * @param {string|null} [entry.languageName] - The story's language, where its events leave it in doubt
  * @returns {Array<{role: string, content: string}>}
  */
-export function entryMessages({ name, otherNames = [], storyText, isFromNotes = false, standingEntry = null, languageName = null }) {
+export function entryMessages({ name, otherNames = [], storyText, isFromNotes = false, standingEntry = null, isCatchUp = false, languageName = null }) {
+    const since = isCatchUp ? ' since their entry was last written' : '';
     const source = isFromNotes
-        ? `Notes on the story's events that matter to ${name}, oldest first:`
-        : `The story's events naming ${name}, oldest first, one per line:`;
+        ? `Notes on ${name}${since}, part by part, oldest first: what each part of the story shows of who they are, then its biggest events:`
+        : `The story's events naming ${name}${since}, oldest first, one per line:`;
     const parts = [source, '', String(storyText).trim(), ''];
     if (standingEntry) parts.push(`${name}'s entry as it stands:`, '', String(standingEntry).trim(), '');
     const alsoCalled = otherNames.length ? `, also called ${otherNames.join(', ')}` : '';
     parts.push(
         `Write one lorebook entry about ${name}, a character in this story${alsoCalled}. The model writing the story's next replies reads it `
-            + `whenever ${name} comes up, so it must hold what stays true about ${name} and the events that made them who they are.`,
+            + `whenever ${name} comes up, so it must hold who ${name} is, not a summary of the story: what stays true about them, and the `
+            + 'turning points that made them who they are.',
         '',
         'Write these five sections, each under its heading exactly as written, on a line of its own:',
         ...ENTRY_SECTIONS.map(section => `[${section.name}]: ${section.holds}.`),
@@ -164,6 +213,10 @@ export function entryMessages({ name, otherNames = [], storyText, isFromNotes = 
         'Rules:',
         `- Write only what the ${isFromNotes ? 'notes' : 'events'} say or plainly show. Never invent.`,
         `- Leave out what changes from scene to scene: where ${name} is now, what they wear, how they look, how they feel at the moment. Another tool tracks those.`,
+        `- The ${isFromNotes ? 'notes' : 'events'} run in story order, and a later one can correct an earlier one: a secret comes out, or the reason behind something `
+            + 'proves to be another. Write each section as the latest ones tell it, not as the account they correct.',
+        `- [Key events] holds the turning points that changed ${name} or the story most, picked from the story's start to now: one event per line, `
+            + 'never two in one line, even two with the same time. Leave the smaller events out.',
         '- Use every name exactly as the events write it.',
         `- ${TIME_RULE}`,
         `- ${languageRule(languageName)} Keep the headings in English, as written.`,
@@ -172,10 +225,13 @@ export function entryMessages({ name, otherNames = [], storyText, isFromNotes = 
     if (standingEntry) {
         parts.push(
             '',
-            `Write ${name}'s entry again, whole, from the ${isFromNotes ? 'notes' : 'events'} and the entry as it stands:`,
-            '- Keep every key event and relationship the entry holds, unless the events show it was wrong. Add the ones the newer events bring.',
-            `- When [Key events] would pass ${KEY_EVENT_LINES} lines, merge lines from one stretch of the story into one line that keeps their outcome. `
-                + `Never drop an event that changed ${name} or the story.`,
+            isCatchUp
+                ? `Write ${name}'s entry again, whole, from the entry as it stands and the ${isFromNotes ? 'notes' : 'events'} since it was written:`
+                : `Write ${name}'s entry again, whole, from the ${isFromNotes ? 'notes' : 'events'} and the entry as it stands:`,
+            ...(isCatchUp ? ['- The entry holds the story before these events. Keep what it says, unless the events show it was wrong.'] : []),
+            '- Keep every relationship the entry holds, unless the events show it was wrong. Add the ones the newer events bring.',
+            "- Pick [Key events] again from the whole story: keep the entry's key events and add the newer turning points. Once [Key events] is "
+                + 'full, a newer event takes the place of a smaller one only when it is bigger.',
             '- When the newer events changed a trait or a tie, write it as it stands now and say in a few words how it changed.',
         );
     }
@@ -183,20 +239,25 @@ export function entryMessages({ name, otherNames = [], storyText, isFromNotes = 
 }
 
 /**
- * The notes on one slice of a character's events, for an arc too long for one entry call (§4.4, §5.2): every event of
- * the slice that matters to them, oldest first, with the detail an entry keeps.
+ * The notes on one slice of a character's events, for an arc too long for one entry call (§4.4, §5.2): what the slice
+ * shows of who they are, and its biggest events, oldest first, each list a share of the lines one arc's notes hold.
  *
  * @param {{name: string, eventLines: string[], sliceNumber: number, sliceCount: number, languageName?: string|null}} slice
  * @returns {Array<{role: string, content: string}>}
  */
 export function notesMessages({ name, eventLines, sliceNumber, sliceCount, languageName = null }) {
+    const linesEach = notesLinesPerSlice(sliceCount);
     const prompt = [
         `Part ${sliceNumber} of ${sliceCount} of the story's events naming ${name}, oldest first, one per line:`,
         '',
         eventLines.join('\n'),
         '',
-        `List, oldest first, every event above that matters to ${name}: when it happened, what happened, their part, the outcome, and what it shows `
-            + 'about them. One line per event. Keep names as written. Leave out where they were, what they wore and how they felt.',
+        `Take notes on this part for a lorebook entry about ${name}, in two lists:`,
+        `Who they are: at most ${linesEach} lines, one fact per line, on what this part shows of ${name}'s identity, personality, past and ties. `
+            + 'When it shows more of their past, or shows an earlier account of it was wrong, say so.',
+        `Events: at most ${linesEach} lines, the events of this part that changed ${name} or the story most, oldest first, one event per line: `
+            + 'when it happened, what happened, their part, the outcome.',
+        'Keep names as written. Leave out where they were, what they wore and how they felt.',
         TIME_RULE,
         languageRule(languageName),
     ].join('\n');
